@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -170,70 +169,80 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 	t := tk.T
 	off := yearOffset // сдвиг лет есть и в служебных таблицах (config, configcas...)
 	var fx fixes
-	msCols := make([]string, len(t.Cols))
 	pgCols := make([]string, len(t.Cols))
-	dests := make([]any, len(t.Cols))
-	var encs []encoder
-	var bencs []func(w wr) error
 	for i, c := range t.Cols {
 		pgCols[i] = qpg(c.Name)
-		if copyBinary {
-			bc, err := makeBinCol(c, off, &fx)
-			if err != nil {
-				return 0, fmt.Errorf("%s.%s: %w", t.Name, c.Name, err)
-			}
-			msCols[i], dests[i] = bc.expr, bc.dest
-			bencs = append(bencs, bc.enc)
-			continue
-		}
-		e, err := makeEncoder(c, off, &fx)
-		if err != nil {
-			return 0, err
-		}
-		encs = append(encs, e)
-		msCols[i] = qms(c.MsName)
-	}
-	vals := make([]any, len(t.Cols))
-	if !copyBinary {
-		for i := range vals {
-			dests[i] = &vals[i]
-		}
-	}
-	q := fmt.Sprintf("select %s from %s with (nolock)", strings.Join(msCols, ", "), qms(t.MsName))
-	if tk.Where != "" {
-		q += " where " + tk.Where
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	rows, err := db.QueryContext(ctx, q)
-	if err != nil {
-		return 0, fmt.Errorf("%s: чтение: %w", t.Name, err)
-	}
-	defer rows.Close()
-
 	pr, pw := io.Pipe()
 	var n int64
-	go func() {
-		bw := bufio.NewWriterSize(pw, 1<<20)
-		var err error
-		if copyBinary {
-			bw.Write(binHeader)
+	if copyBinary {
+		source, err := openRowSource(ctx, db, tk, off, &fx)
+		if err != nil {
+			return 0, err
 		}
-		var nf [2]byte
-		binary.BigEndian.PutUint16(nf[:], uint16(len(t.Cols)))
-		for rows.Next() {
-			if err = rows.Scan(dests...); err != nil {
-				break
-			}
-			if copyBinary {
-				bw.Write(nf[:])
-				for i, e := range bencs {
-					if err = e(bw); err != nil {
-						err = fmt.Errorf("%s.%s: %w", t.Name, t.Cols[i].Name, err)
-						break
-					}
+		defer source.abort()
+		go func() {
+			bw := bufio.NewWriterSize(pw, 1<<20)
+			bw.Write(binHeader)
+			var err error
+			for {
+				var more bool
+				more, err = source.writeRow(bw)
+				if err != nil || !more {
+					break
 				}
-			} else {
+				n++
+				if n%10000 == 0 {
+					st.rows.Add(10000)
+				}
+			}
+			st.rows.Add(n % 10000)
+			if err == nil {
+				err = source.finish()
+			}
+			if err == nil {
+				bw.Write([]byte{0xff, 0xff})
+				err = bw.Flush()
+			}
+			if err != nil {
+				err = fmt.Errorf("%s: %w", t.Name, err)
+			}
+			pw.CloseWithError(err)
+		}()
+	} else {
+		msCols := make([]string, len(t.Cols))
+		var encs []encoder
+		for i, c := range t.Cols {
+			e, err := makeEncoder(c, off, &fx)
+			if err != nil {
+				return 0, err
+			}
+			encs = append(encs, e)
+			msCols[i] = qms(c.MsName)
+		}
+		vals := make([]any, len(t.Cols))
+		dests := make([]any, len(t.Cols))
+		for i := range vals {
+			dests[i] = &vals[i]
+		}
+		q := fmt.Sprintf("select %s from %s with (nolock)", strings.Join(msCols, ", "), qms(t.MsName))
+		if tk.Where != "" {
+			q += " where " + tk.Where
+		}
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			return 0, fmt.Errorf("%s: чтение: %w", t.Name, err)
+		}
+		defer rows.Close()
+		go func() {
+			bw := bufio.NewWriterSize(pw, 1<<20)
+			var err error
+			for rows.Next() {
+				if err = rows.Scan(dests...); err != nil {
+					break
+				}
 				for i, e := range encs {
 					if i > 0 {
 						bw.WriteByte('\t')
@@ -244,27 +253,24 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 					}
 				}
 				bw.WriteByte('\n')
+				if err != nil {
+					break
+				}
+				n++
+				if n%10000 == 0 {
+					st.rows.Add(10000)
+				}
 			}
-			if err != nil {
-				break
+			if err == nil {
+				err = rows.Err()
 			}
-			n++
-			if n%10000 == 0 {
-				st.rows.Add(10000)
+			st.rows.Add(n % 10000)
+			if err == nil {
+				err = bw.Flush()
 			}
-		}
-		if err == nil {
-			err = rows.Err()
-		}
-		st.rows.Add(n % 10000)
-		if err == nil && copyBinary {
-			bw.Write([]byte{0xff, 0xff})
-		}
-		if err == nil {
-			err = bw.Flush()
-		}
-		pw.CloseWithError(err)
-	}()
+			pw.CloseWithError(err)
+		}()
+	}
 
 	conn, err := pg.Acquire(ctx)
 	if err != nil {

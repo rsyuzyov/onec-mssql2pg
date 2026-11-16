@@ -21,6 +21,7 @@ type wr interface {
 	Write([]byte) (int, error)
 	WriteByte(byte) error
 	WriteString(string) (int, error)
+	AvailableBuffer() []byte // для записи без выделения памяти: append в него и Write
 }
 
 // binCol — чтение одной колонки: выражение в SELECT, приемник Scan и кодировщик.
@@ -31,9 +32,21 @@ type binCol struct {
 }
 
 func putLen(w wr, n int) {
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], uint32(int32(n)))
-	w.Write(b[:])
+	w.Write(binary.BigEndian.AppendUint32(w.AvailableBuffer(), uint32(int32(n))))
+}
+
+// putInt пишет длину и целое в size байт (2, 4 или 8) одним Write, без выделения памяти.
+func putInt(w wr, size int, value uint64) {
+	buf := binary.BigEndian.AppendUint32(w.AvailableBuffer(), uint32(size))
+	switch size {
+	case 2:
+		buf = binary.BigEndian.AppendUint16(buf, uint16(value))
+	case 4:
+		buf = binary.BigEndian.AppendUint32(buf, uint32(value))
+	default:
+		buf = binary.BigEndian.AppendUint64(buf, value)
+	}
+	w.Write(buf)
 }
 
 func putNull(w wr) { putLen(w, -1) }
@@ -84,6 +97,9 @@ func numericBin(s []byte, buf []byte) ([]byte, error) {
 			break
 		}
 	}
+	if len(intPart)+len(frac) > 120 {
+		return nil, fmt.Errorf("numeric: слишком длинное %q", s)
+	}
 	for _, c := range intPart {
 		if c < '0' || c > '9' {
 			return nil, fmt.Errorf("numeric: %q", s)
@@ -94,9 +110,16 @@ func numericBin(s []byte, buf []byte) ([]byte, error) {
 			return nil, fmt.Errorf("numeric: %q", s)
 		}
 	}
+	return numericBinParts(neg, intPart, frac, buf), nil
+}
+
+// numericBinParts — двоичный numeric PostgreSQL по цифрам целой и дробной части (ASCII),
+// без выделения памяти: группы по 4 цифры собираются в массив на стеке.
+func numericBinParts(neg bool, intPart, frac []byte, buf []byte) []byte {
 	dscale := len(frac)
+	var groups [40]int16
+	count := 0
 	// Группы по 4 цифры вокруг десятичной точки.
-	var digits []int16
 	lead := (4 - len(intPart)%4) % 4
 	nInt := (len(intPart) + lead) / 4
 	grp := 0
@@ -105,7 +128,8 @@ func numericBin(s []byte, buf []byte) ([]byte, error) {
 		grp = grp*10 + int(c-'0')
 		cnt++
 		if cnt == 4 {
-			digits = append(digits, int16(grp))
+			groups[count] = int16(grp)
+			count++
 			grp, cnt = 0, 0
 		}
 	}
@@ -114,7 +138,8 @@ func numericBin(s []byte, buf []byte) ([]byte, error) {
 		grp = grp*10 + int(c-'0')
 		cnt++
 		if cnt == 4 {
-			digits = append(digits, int16(grp))
+			groups[count] = int16(grp)
+			count++
 			grp, cnt = 0, 0
 		}
 	}
@@ -122,8 +147,10 @@ func numericBin(s []byte, buf []byte) ([]byte, error) {
 		for ; cnt < 4; cnt++ {
 			grp *= 10
 		}
-		digits = append(digits, int16(grp))
+		groups[count] = int16(grp)
+		count++
 	}
+	digits := groups[:count]
 	weight := nInt - 1
 	for len(digits) > 0 && digits[0] == 0 {
 		digits = digits[1:]
@@ -147,7 +174,7 @@ func numericBin(s []byte, buf []byte) ([]byte, error) {
 	for _, d := range digits {
 		buf = binary.BigEndian.AppendUint16(buf, uint16(d))
 	}
-	return buf, nil
+	return buf
 }
 
 func isMsString(t string) bool {
@@ -167,8 +194,7 @@ func makeBinCol(c Col, yearOffset int, fx *fixes) (*binCol, error) {
 				putNull(w)
 				return nil
 			}
-			putLen(w, 4)
-			w.Write([]byte{0, 0, 0, 1})
+			putInt(w, 4, 1)
 			return nil
 		}
 	case isMsString(c.MsType):
@@ -278,10 +304,7 @@ func makeBinCol(c Col, yearOffset int, fx *fixes) (*binCol, error) {
 			}
 			// Время без часового пояса: берем показания часов как UTC.
 			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
-			var b [8]byte
-			binary.BigEndian.PutUint64(b[:], uint64(t.UnixMicro()-pgEpoch))
-			putLen(w, 8)
-			w.Write(b[:])
+			putInt(w, 8, uint64(t.UnixMicro()-pgEpoch))
 			return nil
 		}
 	case c.PgType == "numeric":
@@ -311,10 +334,7 @@ func makeBinCol(c Col, yearOffset int, fx *fixes) (*binCol, error) {
 				putNull(w)
 				return nil
 			}
-			var b [8]byte
-			binary.BigEndian.PutUint64(b[:], uint64(d.Int64))
-			putLen(w, size)
-			w.Write(b[8-size:])
+			putInt(w, size, uint64(d.Int64))
 			return nil
 		}
 	default:

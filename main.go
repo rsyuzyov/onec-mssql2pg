@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime/debug"
 	"runtime/pprof"
@@ -32,6 +33,8 @@ func main() {
 	splitMB := flag.Int64("split-mb", 2048, "таблицы больше этого объема (МБ, с LOB) делятся на части по ключу")
 	ddlFile := flag.String("ddl", "", "режим ddl: файл с командами (CREATE INDEX, ALTER TABLE ...), выполняются параллельно")
 	format := flag.String("format", "binary", "формат COPY в PostgreSQL: binary | text")
+	reader := flag.String("reader", "driver", "copy: чем читать MS SQL — driver (database/sql) | bcp (mssql-tools18, быстрее; только -format binary)")
+	bcpBinary := flag.String("bcp", "bcp", "-reader bcp: путь к bcp (например /opt/mssql-tools18/bin/bcp)")
 	gcPercent := flag.Int("gc", 400, "GOGC для утилиты: реже сборка мусора ценой памяти")
 	stateFile := flag.String("state", "onec-mssql2pg-state.json", "prepare/restore: файл с прежними настройками сервера")
 	restartCmd := flag.String("restart-cmd", "", "prepare/restore: команда перезапуска PostgreSQL; без нее — выход с кодом 3")
@@ -66,6 +69,10 @@ func main() {
 		defer pprof.StopCPUProfile()
 	}
 	copyBinary = *format == "binary"
+	readerKind, bcpPath = *reader, *bcpBinary
+	if readerKind != "driver" && readerKind != "bcp" {
+		log.Fatalf("-reader: driver или bcp, получено %q", readerKind)
+	}
 	debug.SetGCPercent(*gcPercent)
 
 	ctx := context.Background()
@@ -80,6 +87,19 @@ func main() {
 	needMs := *mode == "copy" || *mode == "plan" || *mode == "splits" || *mode == "verify-counts" || *mode == "verify-binarydata" || *mode == "delta" || *mode == "cdc-enable" || *mode == "cdc-disable"
 	if pgDSN == "" || (needMs && msDSN == "") || (*mode == "verify-pg" && refDSN == "") {
 		log.Fatal("нужны переменные окружения MSSQL_DSN и PG_DSN (для verify-pg — PG_DSN и PG_REF_DSN)")
+	}
+	if readerKind == "bcp" {
+		if !copyBinary {
+			log.Fatal("-reader bcp работает только с -format binary")
+		}
+		login, err := parseBcpDSN(msDSN)
+		if err != nil {
+			log.Fatal(err)
+		}
+		bcpLogin = login
+		if _, err := exec.LookPath(bcpPath); err != nil {
+			log.Fatalf("-reader bcp: %v", err)
+		}
 	}
 	pgCfg, err := pgxpool.ParseConfig(pgDSN)
 	if err != nil {

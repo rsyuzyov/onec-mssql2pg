@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
@@ -66,6 +65,7 @@ func (tw *tableWriter) run(pg *pgxpool.Pool) error {
 			if err == nil {
 				_, err = bw.Write(b)
 			}
+			blockPool.Put(b[:0])
 		}
 		if err == nil {
 			bw.Write([]byte{0xff, 0xff})
@@ -111,40 +111,29 @@ func (tw *tableWriter) partDone() {
 	}
 }
 
+// blockPool — блоки строк между читателями и писателями: писатель возвращает блок после записи.
+var blockPool = sync.Pool{New: func() any { return make([]byte, 0, faninBlock+64<<10) }}
+
+func newBlock() []byte { return blockPool.Get().([]byte)[:0] }
+
 // readPart читает часть таблицы и отдает писателю блоки целых строк.
 func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, fx *fixes) (int64, error) {
 	t := tk.T
 	ctx := tw.ctx
-	msCols := make([]string, len(t.Cols))
-	dests := make([]any, len(t.Cols))
-	encs := make([]func(w wr) error, len(t.Cols))
-	for i, c := range t.Cols {
-		bc, err := makeBinCol(c, yearOffset, fx)
-		if err != nil {
-			return 0, fmt.Errorf("%s.%s: %w", t.Name, c.Name, err)
-		}
-		msCols[i], dests[i], encs[i] = bc.expr, bc.dest, bc.enc
-	}
-	q := fmt.Sprintf("select %s from %s with (nolock)", strings.Join(msCols, ", "), qms(t.MsName))
-	if tk.Where != "" {
-		q += " where " + tk.Where
-	}
-	rows, err := db.QueryContext(ctx, q)
+	source, err := openRowSource(ctx, db, tk, yearOffset, fx)
 	if err != nil {
-		return 0, fmt.Errorf("%s: чтение: %w", t.Name, err)
+		return 0, err
 	}
-	defer rows.Close()
-	var nf [2]byte
-	binary.BigEndian.PutUint16(nf[:], uint16(len(t.Cols)))
-	buf := bytes.NewBuffer(make([]byte, 0, faninBlock+64<<10))
+	defer source.abort()
+	buf := bytes.NewBuffer(newBlock())
 	var n int64
 	send := func() error {
 		if buf.Len() == 0 {
 			return nil
 		}
-		b := make([]byte, buf.Len())
-		copy(b, buf.Bytes())
-		buf.Reset()
+		// Блок уходит писателю целиком, без копии; читатель берет новый из пула.
+		b := buf.Bytes()
+		buf = bytes.NewBuffer(newBlock())
 		select {
 		case tw.blocks <- b:
 			return nil
@@ -152,15 +141,13 @@ func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, f
 			return ctx.Err()
 		}
 	}
-	for rows.Next() {
-		if err := rows.Scan(dests...); err != nil {
+	for {
+		more, err := source.writeRow(buf)
+		if err != nil {
 			return n, fmt.Errorf("%s: %w", t.Name, err)
 		}
-		buf.Write(nf[:])
-		for i, e := range encs {
-			if err := e(buf); err != nil {
-				return n, fmt.Errorf("%s.%s: %w", t.Name, t.Cols[i].Name, err)
-			}
+		if !more {
+			break
 		}
 		n++
 		if n%10000 == 0 {
@@ -173,7 +160,7 @@ func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, f
 		}
 	}
 	st.rows.Add(n % 10000)
-	if err := rows.Err(); err != nil {
+	if err := source.finish(); err != nil {
 		return n, fmt.Errorf("%s: %w", t.Name, err)
 	}
 	return n, send()
