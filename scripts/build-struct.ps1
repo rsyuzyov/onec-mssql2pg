@@ -4,7 +4,8 @@
 #   2) заготовка в локальном SQL Server: пустые таблицы и индексы;
 #   3) служебные таблицы с данными — bcp с боевого SQL в заготовку;
 #   4) ibcmd infobase replicate заготовки в PostgreSQL (служебные таблицы — в формате новой платформы).
-# Учетные данные — файл key=value (-EnvFile), в вывод не попадают:
+# Учетные данные — переменные окружения или файл key=value (-EnvFile; если файла нет — берутся переменные
+# окружения с теми же именами), в вывод не попадают:
 #   LOCAL_SQL=sqlserver://sa:пароль@localhost:1433     (SQL Server заготовки)
 #   SOURCE_SQL=sqlserver://sa:пароль@source-host:1433  (боевой SQL Server, только чтение)
 #   PG_USER=postgres
@@ -28,7 +29,14 @@ $sqlcmdExe = Join-Path $SqlToolsDir 'SQLCMD.EXE'
 $bcpExe = Join-Path $SqlToolsDir 'bcp.exe'
 
 $envValues = @{}
-Get-Content $EnvFile | Where-Object { $_ -match '=' } | ForEach-Object { $pair = $_.Split('=', 2); $envValues[$pair[0].Trim()] = $pair[1].Trim() }
+if (Test-Path $EnvFile) {
+    Get-Content $EnvFile | Where-Object { $_ -match '=' } | ForEach-Object { $pair = $_.Split('=', 2); $envValues[$pair[0].Trim()] = $pair[1].Trim() }
+} else {
+    foreach ($variableName in @('LOCAL_SQL', 'SOURCE_SQL', 'PG_USER', 'PG_PASSWORD')) {
+        $envValues[$variableName] = [Environment]::GetEnvironmentVariable($variableName)
+        if (-not $envValues[$variableName]) { throw "нет файла $EnvFile и не задана переменная окружения $variableName" }
+    }
+}
 function Split-SqlDsn([string]$dsn) {
     $uri = [Uri]$dsn
     $credentials = $uri.UserInfo.Split(':', 2)
