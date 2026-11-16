@@ -26,7 +26,7 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "copy", "copy | plan | splits | verify-counts | verify-pg | ddl | prepare | restore | delta | cdc-enable | cdc-disable")
+	mode := flag.String("mode", "copy", "copy | plan | splits | verify-counts | verify-binarydata | verify-pg | ddl | prepare | restore | delta | cdc-enable | cdc-disable")
 	workers := flag.Int("workers", 24, "число параллельных потоков")
 	splitRows := flag.Int64("split-rows", 20_000_000, "таблицы больше этого числа строк делятся на части по ключу")
 	splitMB := flag.Int64("split-mb", 2048, "таблицы больше этого объема (МБ, с LOB) делятся на части по ключу")
@@ -53,6 +53,9 @@ func main() {
 	truncate := flag.Bool("truncate", false, "очистить целевые таблицы перед заливкой")
 	ignoreCols := flag.String("ignore-cols", "", "verify-pg: колонки через запятую, которые не сравнивать (например _version)")
 	yearOffset := flag.Int("year-offset", -1, "сдвиг лет дат 1С в MS SQL; -1 — взять из _YearOffset")
+	serviceTables := flag.Bool("service", true, "verify-counts: сверять и служебные таблицы (без «_» в начале и _yearoffset), которые есть в обеих базах; -only/-exclude на них не действуют")
+	sampleSize := flag.Int("sample", 20, "verify-binarydata: ссылок 0x0201<guid> на колонку-хранилище")
+	sampleTimeout := flag.Int("sample-timeout", 60, "verify-binarydata: секунд на просмотр одной колонки (колонка без ссылок читается целиком)")
 	flag.Parse()
 	if *cpuProfile != "" {
 		f, err := os.Create(*cpuProfile)
@@ -74,7 +77,7 @@ func main() {
 		shardK--
 	}
 	msDSN, pgDSN, refDSN := os.Getenv("MSSQL_DSN"), os.Getenv("PG_DSN"), os.Getenv("PG_REF_DSN")
-	needMs := *mode == "copy" || *mode == "plan" || *mode == "splits" || *mode == "verify-counts" || *mode == "delta" || *mode == "cdc-enable" || *mode == "cdc-disable"
+	needMs := *mode == "copy" || *mode == "plan" || *mode == "splits" || *mode == "verify-counts" || *mode == "verify-binarydata" || *mode == "delta" || *mode == "cdc-enable" || *mode == "cdc-disable"
 	if pgDSN == "" || (needMs && msDSN == "") || (*mode == "verify-pg" && refDSN == "") {
 		log.Fatal("нужны переменные окружения MSSQL_DSN и PG_DSN (для verify-pg — PG_DSN и PG_REF_DSN)")
 	}
@@ -258,7 +261,32 @@ func main() {
 			time.Sleep(time.Duration(*loop) * time.Second)
 		}
 	case "verify-counts":
-		if err := verifyCounts(ctx, db, pg, tables, *workers); err != nil {
+		var pairs []countPair
+		inPairs := map[string]bool{}
+		for _, table := range tables {
+			pairs = append(pairs, countPair{pgName: table.Name, msName: table.MsName, service: isServiceTable(table.Name)})
+			inPairs[table.Name] = true
+		}
+		if *serviceTables {
+			servicePairs, onlyPg, onlyMs := serviceCountPairs(pgCols, msCols)
+			for _, pair := range servicePairs {
+				if !inPairs[pair.pgName] {
+					pairs = append(pairs, pair)
+				}
+			}
+			log.Printf("служебных таблиц в обеих базах: %d", len(servicePairs))
+			if len(onlyPg) > 0 {
+				log.Printf("служебные только в PG (свои у платформы, не расхождение): %s", strings.Join(onlyPg, ", "))
+			}
+			if len(onlyMs) > 0 {
+				log.Printf("служебные только в MS SQL (не расхождение, но проверь, что они не нужны платформе): %s", strings.Join(onlyMs, ", "))
+			}
+		}
+		if err := verifyCounts(ctx, db, pg, pairs, *workers); err != nil {
+			log.Fatal(err)
+		}
+	case "verify-binarydata":
+		if err := verifyBinaryData(ctx, db, pg, pgCols, msCols, tables, *sampleSize, *workers, time.Duration(*sampleTimeout)*time.Second); err != nil {
 			log.Fatal(err)
 		}
 	default:
