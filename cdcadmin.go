@@ -31,6 +31,9 @@ func cdcEnable(ctx context.Context, db *sql.DB, tables []*Table, rounds int, loc
 		}
 		log.Print("CDC включен в базе")
 	}
+	if err := ensureTextReplSize(ctx, conn); err != nil {
+		return err
+	}
 	keys, err := uniqueKeys(ctx, db)
 	if err != nil {
 		return err
@@ -86,7 +89,38 @@ func cdcEnable(ctx context.Context, db *sql.DB, tables []*Table, rounds int, loc
 	return nil
 }
 
+// ensureTextReplSize снимает ограничение 'max text repl size' (по умолчанию 65536 байт).
+//
+// Пока на таблице включен CDC, запись большого объекта длиннее этого предела падает у пользователя ошибкой 7139
+// («Длина данных больших объектов (…) для репликации превышает заданный максимум (65536)») — у 1С это, например,
+// сохранение настроек формы. -1 снимает ограничение на ходу, без перезапуска. cdc-disable значение не возвращает:
+// без CDC и репликации параметр ни на что не влияет, а возврат заводит ту же ошибку на следующий перенос.
+func ensureTextReplSize(ctx context.Context, conn *sql.Conn) error {
+	const readSetting = "select cast(value_in_use as bigint) from sys.configurations where name = 'max text repl size (B)'"
+	var before int64
+	if err := conn.QueryRowContext(ctx, readSetting).Scan(&before); err != nil {
+		return fmt.Errorf("max text repl size: %w", err)
+	}
+	if before == -1 {
+		log.Print("max text repl size: -1 (без ограничения), менять не нужно")
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, "exec sp_configure 'max text repl size', -1; reconfigure"); err != nil {
+		return fmt.Errorf("sp_configure 'max text repl size', -1: %w (нужно право ALTER SETTINGS)", err)
+	}
+	var after int64
+	if err := conn.QueryRowContext(ctx, readSetting).Scan(&after); err != nil {
+		return fmt.Errorf("max text repl size: %w", err)
+	}
+	log.Printf("max text repl size: было %d, стало %d (cdc-disable не возвращает)", before, after)
+	if after != -1 {
+		return fmt.Errorf("max text repl size после reconfigure = %d, ожидалось -1", after)
+	}
+	return nil
+}
+
 // cdcDisable снимает CDC со всей базы: задания захвата и очистки, таблицы изменений.
+// 'max text repl size', выставленный cdc-enable, остается -1 (см. ensureTextReplSize).
 func cdcDisable(ctx context.Context, db *sql.DB) error {
 	var enabled bool
 	if err := db.QueryRowContext(ctx, "select is_cdc_enabled from sys.databases where name = db_name()").Scan(&enabled); err != nil {
