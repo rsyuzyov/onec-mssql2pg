@@ -34,7 +34,7 @@ func main() {
 	splitMB := flag.Int64("split-mb", 2048, "таблицы больше этого объема (МБ, с LOB) делятся на части по ключу")
 	ddlFile := flag.String("ddl", "", "режим ddl: файл с командами (CREATE INDEX, ALTER TABLE ...), выполняются параллельно")
 	format := flag.String("format", "binary", "формат COPY в PostgreSQL: binary | text")
-	reader := flag.String("reader", "driver", "copy: чем читать MS SQL — driver (database/sql) | bcp (mssql-tools18, быстрее; только -format binary)")
+	reader := flag.String("reader", "auto", "copy, serve: чем читать строки MS SQL — auto (bcp, если он есть и запускается, иначе драйвер) | bcp (без bcp — ошибка) | driver")
 	bcpBinary := flag.String("bcp", defaultBcpPath(), "-reader bcp: путь к bcp (например /opt/mssql-tools18/bin/bcp)")
 	listen := flag.String("listen", "", "serve: адрес:порт читателя у источника, например 10.0.0.5:5480")
 	relayAllow := flag.String("relay-allow", "", "serve: адреса и сети заливки через запятую (10.0.0.7, 10.0.1.0/24); пусто — любой адрес, токен проверяется всегда")
@@ -87,9 +87,6 @@ func main() {
 	}
 	copyBinary = *format == "binary"
 	readerKind, bcpPath = *reader, *bcpBinary
-	if readerKind != "driver" && readerKind != "bcp" {
-		log.Fatalf("-reader: driver или bcp, получено %q", readerKind)
-	}
 	debug.SetGCPercent(*gcPercent)
 
 	ctx := context.Background()
@@ -105,7 +102,7 @@ func main() {
 		if msDSN == "" {
 			log.Fatal("serve: нужна переменная окружения MSSQL_DSN")
 		}
-		if err := setupBcp(msDSN); err != nil {
+		if err := setupBcp(msDSN, *mode); err != nil {
 			log.Fatal(err)
 		}
 		db, err := sql.Open("sqlserver", msDSN)
@@ -146,7 +143,7 @@ func main() {
 	if pgDSN == "" || (needMs && msDSN == "") || (*mode == "verify-pg" && refDSN == "") {
 		log.Fatal("нужны переменные окружения MSSQL_DSN и PG_DSN (для verify-pg — PG_DSN и PG_REF_DSN)")
 	}
-	if err := setupBcp(msDSN); err != nil {
+	if err := setupBcp(msDSN, *mode); err != nil {
 		log.Fatal(err)
 	}
 	pgCfg, err := pgxpool.ParseConfig(pgDSN)
@@ -362,28 +359,71 @@ func main() {
 	}
 }
 
-// setupBcp — проверки и параметры входа для -reader bcp (ничего не делает при -reader driver).
-func setupBcp(msDSN string) error {
-	if readerKind != "bcp" {
+// setupBcp выбирает, чем читать строки таблиц (copy и serve), и готовит вход для bcp. Остальные режимы
+// (verify, delta, cdc) читают драйвером всегда.
+func setupBcp(msDSN, mode string) error {
+	if mode != "copy" && mode != "serve" {
+		readerKind = "driver"
 		return nil
 	}
-	if !copyBinary {
-		return errors.New("-reader bcp работает только с -format binary")
+	probe := func() (string, int, error) {
+		path, err := exec.LookPath(bcpPath)
+		if err != nil {
+			return "", 0, err
+		}
+		major, err := bcpMajorVersion(path)
+		return path, major, err
 	}
-	path, err := exec.LookPath(bcpPath)
-	if err != nil {
-		return fmt.Errorf("-reader bcp: %v", err)
-	}
-	bcpPath = path
-	major, err := bcpMajorVersion(bcpPath)
-	if err != nil {
-		return fmt.Errorf("-reader bcp: %v", err)
-	}
-	login, err := parseBcpDSN(msDSN, major)
+	choice, err := chooseReader(readerKind, copyBinary, msDSN, probe)
 	if err != nil {
 		return err
 	}
-	bcpLogin = login
-	log.Printf("-reader bcp: %s (версия %d)", bcpPath, major)
+	readerKind, bcpLogin = choice.kind, choice.login
+	if choice.kind == "bcp" {
+		bcpPath = choice.path
+		log.Printf("чтение через bcp: %s (версия %d)", bcpPath, choice.major)
+	} else if choice.note != "" {
+		log.Print(choice.note)
+	}
 	return nil
+}
+
+// readerChoice — итог выбора способа чтения.
+type readerChoice struct {
+	kind  string // driver | bcp
+	path  string
+	major int
+	login *bcpConn
+	note  string // почему auto ушел на драйвер
+}
+
+// chooseReader: driver — драйвер; bcp — bcp, а без него ошибка; auto — bcp, если он запускается
+// (bcp -v) и подходит к задаче, иначе драйвер с пояснением.
+func chooseReader(requested string, binaryFormat bool, msDSN string, probe func() (string, int, error)) (readerChoice, error) {
+	switch requested {
+	case "driver":
+		return readerChoice{kind: "driver"}, nil
+	case "bcp", "auto":
+	default:
+		return readerChoice{}, fmt.Errorf("-reader: auto, bcp или driver, получено %q", requested)
+	}
+	forced := requested == "bcp"
+	fallback := func(reason string) (readerChoice, error) {
+		if forced {
+			return readerChoice{}, fmt.Errorf("-reader bcp: %s", reason)
+		}
+		return readerChoice{kind: "driver", note: reason + ", чтение драйвером"}, nil
+	}
+	if !binaryFormat {
+		return fallback("bcp работает только с -format binary")
+	}
+	path, major, err := probe()
+	if err != nil {
+		return fallback(fmt.Sprintf("bcp не найден (%v)", err))
+	}
+	login, err := parseBcpDSN(msDSN, major)
+	if err != nil {
+		return fallback(err.Error())
+	}
+	return readerChoice{kind: "bcp", path: path, major: major, login: login}, nil
 }

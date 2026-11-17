@@ -366,3 +366,38 @@ func TestParseBcpDSNVersion(t *testing.T) {
 		t.Fatalf("ключи bcp 18: %v, bcp 14: %v", login18.extraArgs, login14.extraArgs)
 	}
 }
+
+func TestChooseReader(t *testing.T) {
+	const dsn = "sqlserver://user:secret@host:1433?database=base"
+	found := func() (string, int, error) { return "/opt/bcp", 18, nil }
+	missing := func() (string, int, error) { return "", 0, errors.New("executable file not found") }
+	cases := []struct {
+		name, requested, dsn string
+		binary               bool
+		probe                func() (string, int, error)
+		wantKind             string
+		wantErr, wantNote    bool
+	}{
+		{"auto с bcp", "auto", dsn, true, found, "bcp", false, false},
+		{"auto без bcp", "auto", dsn, true, missing, "driver", false, true},
+		{"auto, вход Windows", "auto", "sqlserver://host?database=base", true, found, "driver", false, true},
+		{"auto, текстовый COPY", "auto", dsn, false, found, "driver", false, true},
+		{"bcp без bcp", "bcp", dsn, true, missing, "", true, false},
+		{"bcp есть", "bcp", dsn, true, found, "bcp", false, false},
+		{"driver", "driver", dsn, true, found, "driver", false, false},
+		{"неизвестный", "odbc", dsn, true, found, "", true, false},
+	}
+	for _, testCase := range cases {
+		choice, err := chooseReader(testCase.requested, testCase.binary, testCase.dsn, testCase.probe)
+		if (err != nil) != testCase.wantErr || choice.kind != testCase.wantKind || (choice.note != "") != testCase.wantNote {
+			t.Errorf("%s: %+v, err %v", testCase.name, choice, err)
+		}
+		if choice.kind == "bcp" && (choice.login == nil || choice.path != "/opt/bcp") {
+			t.Errorf("%s: нет входа или пути bcp", testCase.name)
+		}
+	}
+	choice, _ := chooseReader("auto", true, dsn, missing)
+	if !strings.Contains(choice.note, "bcp не найден") || !strings.Contains(choice.note, "чтение драйвером") {
+		t.Errorf("строка журнала: %q", choice.note)
+	}
+}

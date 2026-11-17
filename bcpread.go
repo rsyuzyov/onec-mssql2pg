@@ -31,7 +31,7 @@ import (
 // модуля; datetime2 — 5 байт времени в сотнях наносекунд и 3 байта дней от 0001-01-01;
 // datetime — дни от 1900-01-01 (int32) и трехсотые доли секунды (uint32).
 
-// readerKind — чем читать MS SQL: driver (database/sql) или bcp.
+// readerKind — чем читать MS SQL: driver (database/sql) или bcp (после выбора; -reader auto решается при старте).
 var readerKind = "driver"
 
 // bcpPath — исполняемый файл bcp.
@@ -96,7 +96,9 @@ var bcpVersionPattern = regexp.MustCompile(`(\d+)\.\d+\.\d+`)
 
 // bcpMajorVersion — основная версия bcp по выводу «bcp -v» (строка версии локализована, номер — нет).
 func bcpMajorVersion(path string) (int, error) {
-	output, err := exec.Command(path, "-v").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, path, "-v").CombinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("%s -v: %v", path, err)
 	}
