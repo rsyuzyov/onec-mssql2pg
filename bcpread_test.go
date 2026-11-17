@@ -155,3 +155,15 @@ func TestNativeReaderNullsAndGrowth(t *testing.T) {
 		t.Fatalf("ждали конец: %v %v", more, err)
 	}
 }
+
+func TestBcpRowsCopiedLocalized(t *testing.T) {
+	for text, want := range map[string]string{
+		"\n176184 rows copied.\nNetwork packet size (bytes): 32576\n":              "176184",
+		"\nСкопировано строк: 176184.\nРазмер сетевого пакета (в байтах): 32576\n": "176184",
+	} {
+		match := bcpRowsCopied.FindStringSubmatch(text)
+		if match == nil || match[1]+match[2] != want {
+			t.Errorf("%q: %v", text, match)
+		}
+	}
+}

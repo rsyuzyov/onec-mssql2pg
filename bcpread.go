@@ -46,7 +46,9 @@ type bcpConn struct {
 var bcpLogin *bcpConn
 
 // parseBcpDSN разбирает DSN вида sqlserver://user:password@host:port?database=db&encrypt=disable.
-func parseBcpDSN(dsn string) (*bcpConn, error) {
+// bcpMajor — основная версия bcp: ключи шифрования -Y и -u есть только с 18 (mssql-tools18,
+// ODBC Driver 18); у bcp из ODBC 13/17 их нет, а шифрование по умолчанию и так необязательное.
+func parseBcpDSN(dsn string, bcpMajor int) (*bcpConn, error) {
 	parsed, err := url.Parse(dsn)
 	if err != nil || parsed.Scheme != "sqlserver" {
 		return nil, fmt.Errorf("-reader bcp: нужен MSSQL_DSN вида sqlserver://user:password@host:port?database=...")
@@ -69,16 +71,18 @@ func parseBcpDSN(dsn string) (*bcpConn, error) {
 		return nil, fmt.Errorf("-reader bcp: в MSSQL_DSN нет database")
 	}
 	// Шифрование как у драйвера: encrypt=disable|false — без обязательного TLS.
-	switch strings.ToLower(query.Get("encrypt")) {
-	case "disable", "false", "no", "optional":
-		conn.extraArgs = append(conn.extraArgs, "-Yo")
-	case "strict":
-		conn.extraArgs = append(conn.extraArgs, "-Ys")
-	default:
-		conn.extraArgs = append(conn.extraArgs, "-Ym")
-	}
-	if trust := strings.ToLower(query.Get("TrustServerCertificate")); trust == "true" || trust == "" {
-		conn.extraArgs = append(conn.extraArgs, "-u")
+	if bcpMajor >= 18 {
+		switch strings.ToLower(query.Get("encrypt")) {
+		case "disable", "false", "no", "optional":
+			conn.extraArgs = append(conn.extraArgs, "-Yo")
+		case "strict":
+			conn.extraArgs = append(conn.extraArgs, "-Ys")
+		default:
+			conn.extraArgs = append(conn.extraArgs, "-Ym")
+		}
+		if trust := strings.ToLower(query.Get("TrustServerCertificate")); trust == "true" || trust == "" {
+			conn.extraArgs = append(conn.extraArgs, "-u")
+		}
 	}
 	packetSize := query.Get("packet size")
 	if packetSize == "" {
@@ -86,6 +90,22 @@ func parseBcpDSN(dsn string) (*bcpConn, error) {
 	}
 	conn.extraArgs = append(conn.extraArgs, "-a", packetSize)
 	return conn, nil
+}
+
+var bcpVersionPattern = regexp.MustCompile(`(\d+)\.\d+\.\d+`)
+
+// bcpMajorVersion — основная версия bcp по выводу «bcp -v» (строка версии локализована, номер — нет).
+func bcpMajorVersion(path string) (int, error) {
+	output, err := exec.Command(path, "-v").CombinedOutput()
+	if err != nil {
+		return 0, fmt.Errorf("%s -v: %v", path, err)
+	}
+	match := bcpVersionPattern.FindSubmatch(output)
+	if match == nil {
+		return 0, fmt.Errorf("%s -v: не нашел номер версии", path)
+	}
+	major, _ := strconv.Atoi(string(match[1]))
+	return major, nil
 }
 
 // bcpField — поле потока bcp: строка файла формата и кодировщик значения в двоичный COPY.
@@ -317,7 +337,7 @@ func numericFromMs(value []byte, buf []byte) ([]byte, error) {
 // bcpSource — строки задачи из процесса bcp.
 type bcpSource struct {
 	command    *exec.Cmd
-	pipe       *os.File
+	pipe       bcpOutput
 	formatPath string
 	reader     nativeReader
 	fields     []bcpField
@@ -325,7 +345,9 @@ type bcpSource struct {
 	columnHead [2]byte
 	rows       int64
 	waited     bool
-	waitMu     sync.Mutex // finish и abort могут прийти из разных горутин при ошибке записи
+	waitMu     sync.Mutex    // finish и abort могут прийти из разных горутин при ошибке записи
+	exited     chan struct{} // bcp завершился, итог — в exitErr
+	exitErr    error
 }
 
 // startBcp запускает bcp queryout для задачи. Пароль передается на stdin (bcp спрашивает его,
@@ -349,28 +371,36 @@ func startBcp(ctx context.Context, query string, fields []bcpField, columnCount 
 		os.Remove(formatFile.Name())
 		return nil, err
 	}
-	pipeReader, pipeWriter, err := os.Pipe()
+	output, err := newBcpOutput()
 	if err != nil {
 		os.Remove(formatFile.Name())
 		return nil, err
 	}
-	args := []string{query, "queryout", "/dev/fd/3", "-f", formatFile.Name(), "-S", bcpLogin.server,
+	args := []string{query, "queryout", output.target(), "-f", formatFile.Name(), "-S", bcpLogin.server,
 		"-U", bcpLogin.user, "-d", bcpLogin.database}
 	args = append(args, bcpLogin.extraArgs...)
-	source := &bcpSource{pipe: pipeReader, formatPath: formatFile.Name(), fields: fields}
+	source := &bcpSource{pipe: output, formatPath: formatFile.Name(), fields: fields, exited: make(chan struct{})}
 	source.command = exec.CommandContext(ctx, bcpPath, args...)
 	source.command.Stdin = strings.NewReader(bcpLogin.password + "\n")
 	source.command.Stdout = &source.output
 	source.command.Stderr = &source.output
-	source.command.ExtraFiles = []*os.File{pipeWriter}
+	output.attach(source.command)
 	if err := source.command.Start(); err != nil {
-		pipeReader.Close()
-		pipeWriter.Close()
+		output.close()
 		os.Remove(formatFile.Name())
 		return nil, fmt.Errorf("bcp: %w", err)
 	}
-	pipeWriter.Close()
-	source.reader = nativeReader{source: pipeReader, buffer: make([]byte, 1<<20)}
+	go func() {
+		source.exitErr = source.command.Wait()
+		close(source.exited)
+	}()
+	stream, err := output.started(source.exited)
+	if err != nil {
+		source.abort()
+		<-source.exited
+		return nil, fmt.Errorf("bcp: %v: %s", err, bcpErrorText(decodeBcpOutput(source.output.String())))
+	}
+	source.reader = nativeReader{source: stream, buffer: make([]byte, 1<<20)}
 	binary.BigEndian.PutUint16(source.columnHead[:], uint16(columnCount))
 	return source, nil
 }
@@ -396,7 +426,9 @@ func (source *bcpSource) writeRow(output wr) (bool, error) {
 	return true, nil
 }
 
-var bcpRowsCopied = regexp.MustCompile(`(\d+) rows copied`)
+// bcpRowsCopied — итог bcp: английский и русский вывод (bcp из ODBC 13/17 на русской Windows).
+// «176184 rows copied.» или «Скопировано строк: 176184.»
+var bcpRowsCopied = regexp.MustCompile(`(\d+) rows copied|Скопировано строк: (\d+)`)
 
 // finish дожидается bcp и сверяет число строк с его итогом: ошибка посреди выгрузки иначе
 // выглядела бы как конец данных.
@@ -407,10 +439,11 @@ func (source *bcpSource) finish() error {
 		return errors.New("bcp: выгрузка прервана")
 	}
 	defer os.Remove(source.formatPath)
-	source.pipe.Close()
+	source.pipe.close()
 	source.waited = true
-	waitErr := source.command.Wait()
-	text := source.output.String()
+	<-source.exited
+	waitErr := source.exitErr
+	text := decodeBcpOutput(source.output.String())
 	if waitErr != nil {
 		return fmt.Errorf("bcp: %v: %s", waitErr, bcpErrorText(text))
 	}
@@ -421,7 +454,7 @@ func (source *bcpSource) finish() error {
 	if match == nil {
 		return fmt.Errorf("bcp: нет итога «rows copied»: %s", bcpErrorText(text))
 	}
-	if copied, _ := strconv.ParseInt(match[1], 10, 64); copied != source.rows {
+	if copied, _ := strconv.ParseInt(match[1]+match[2], 10, 64); copied != source.rows {
 		return fmt.Errorf("bcp: выгружено %d строк, прочитано %d", copied, source.rows)
 	}
 	return nil
@@ -438,8 +471,8 @@ func (source *bcpSource) abort() {
 	if source.command.Process != nil {
 		source.command.Process.Kill()
 	}
-	source.pipe.Close()
-	source.command.Wait()
+	source.pipe.close()
+	<-source.exited
 	os.Remove(source.formatPath)
 }
 

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -27,14 +28,25 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "copy", "copy | plan | splits | verify-counts | verify-binarydata | verify-pg | ddl | prepare | restore | delta | cdc-enable | cdc-disable")
+	mode := flag.String("mode", "copy", "copy | plan | splits | verify-counts | verify-binarydata | verify-pg | ddl | prepare | restore | delta | cdc-enable | cdc-disable | serve")
 	workers := flag.Int("workers", 24, "число параллельных потоков")
 	splitRows := flag.Int64("split-rows", 20_000_000, "таблицы больше этого числа строк делятся на части по ключу")
 	splitMB := flag.Int64("split-mb", 2048, "таблицы больше этого объема (МБ, с LOB) делятся на части по ключу")
 	ddlFile := flag.String("ddl", "", "режим ddl: файл с командами (CREATE INDEX, ALTER TABLE ...), выполняются параллельно")
 	format := flag.String("format", "binary", "формат COPY в PostgreSQL: binary | text")
 	reader := flag.String("reader", "driver", "copy: чем читать MS SQL — driver (database/sql) | bcp (mssql-tools18, быстрее; только -format binary)")
-	bcpBinary := flag.String("bcp", "bcp", "-reader bcp: путь к bcp (например /opt/mssql-tools18/bin/bcp)")
+	bcpBinary := flag.String("bcp", defaultBcpPath(), "-reader bcp: путь к bcp (например /opt/mssql-tools18/bin/bcp)")
+	listen := flag.String("listen", "", "serve: адрес:порт читателя у источника, например 10.0.0.5:5480")
+	relayAllow := flag.String("relay-allow", "", "serve: адреса и сети заливки через запятую (10.0.0.7, 10.0.1.0/24); пусто — любой адрес, токен проверяется всегда")
+	relayCert := flag.String("relay-cert", "", "serve: сертификат TLS читателя (PEM); вместе с -relay-key включает TLS")
+	relayKey := flag.String("relay-key", "", "serve: закрытый ключ TLS читателя (PEM)")
+	relayStreams := flag.Int("relay-streams", 32, "serve: не больше одновременно читаемых частей")
+	relayAddress := flag.String("relay", "", "copy: читать строки через читатель у источника (-mode serve) по адресу host:port, со сжатием")
+	compress := flag.String("compress", "fastest", "copy -relay: сжатие zstd — fastest | default | better | best | none")
+	relayCA := flag.String("relay-ca", "", "copy -relay: сертификат читателя или его УЦ (PEM) — включает TLS")
+	relayServerName := flag.String("relay-server-name", "", "copy -relay: имя в сертификате читателя (по умолчанию — хост из -relay)")
+	exitOnEOF := flag.Bool("exit-on-eof", false, "serve: завершиться, когда закроется stdin (запуск через ssh: оборвался сеанс — читатель не остается висеть)")
+	envStdin := flag.Bool("env-stdin", false, "прочитать переменные окружения NAME=value со stdin до пустой строки (пароли и токен через stdin ssh)")
 	gcPercent := flag.Int("gc", 400, "GOGC для утилиты: реже сборка мусора ценой памяти")
 	stateFile := flag.String("state", "onec-mssql2pg-state.json", "prepare/restore: файл с прежними настройками сервера")
 	restartCmd := flag.String("restart-cmd", "", "prepare/restore: команда перезапуска PostgreSQL; без нее — выход с кодом 3")
@@ -60,6 +72,11 @@ func main() {
 	sampleSize := flag.Int("sample", 20, "verify-binarydata: ссылок 0x0201<guid> на колонку-хранилище")
 	sampleTimeout := flag.Int("sample-timeout", 60, "verify-binarydata: секунд на просмотр одной колонки (колонка без ссылок читается целиком)")
 	flag.Parse()
+	if *envStdin {
+		if err := readEnvFromStdin(os.Stdin); err != nil {
+			log.Fatal(err)
+		}
+	}
 	if *cpuProfile != "" {
 		f, err := os.Create(*cpuProfile)
 		if err != nil {
@@ -84,22 +101,53 @@ func main() {
 		shardK--
 	}
 	msDSN, pgDSN, refDSN := os.Getenv("MSSQL_DSN"), os.Getenv("PG_DSN"), os.Getenv("PG_REF_DSN")
+	if *mode == "serve" {
+		if msDSN == "" {
+			log.Fatal("serve: нужна переменная окружения MSSQL_DSN")
+		}
+		if err := setupBcp(msDSN); err != nil {
+			log.Fatal(err)
+		}
+		db, err := sql.Open("sqlserver", msDSN)
+		if err != nil {
+			log.Fatal(err)
+		}
+		db.SetMaxOpenConns(*relayStreams + 2)
+		defer db.Close()
+		if *exitOnEOF {
+			// sshd в Windows не снимает процессы сеанса при обрыве, а stdin при этом закрывается.
+			go func() {
+				io.Copy(io.Discard, os.Stdin)
+				log.Print("stdin закрыт — читатель завершается")
+				os.Exit(0)
+			}()
+		}
+		if err := runRelayServe(ctx, db, *listen, *relayAllow, *relayCert, *relayKey, *relayStreams); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *relayAddress != "" {
+		if *mode != "copy" {
+			log.Fatal("-relay — только для -mode copy")
+		}
+		if !copyBinary {
+			log.Fatal("-relay работает только с -format binary")
+		}
+		client, err := newRelayClient(*relayAddress, *compress, *relayCA, *relayServerName)
+		if err != nil {
+			log.Fatal(err)
+		}
+		relay = client
+		readerKind = "driver" // строки читает читатель у источника; здесь драйвер — только для каталога и границ частей
+		defer func() { log.Printf("канал: %s", relay.counters.summary()) }()
+	}
 	needMs := *mode == "copy" || *mode == "plan" || *mode == "splits" || *mode == "verify-counts" || *mode == "verify-binarydata" || *mode == "delta" || *mode == "cdc-enable" || *mode == "cdc-disable"
 	if pgDSN == "" || (needMs && msDSN == "") || (*mode == "verify-pg" && refDSN == "") {
 		log.Fatal("нужны переменные окружения MSSQL_DSN и PG_DSN (для verify-pg — PG_DSN и PG_REF_DSN)")
 	}
-	if readerKind == "bcp" {
-		if !copyBinary {
-			log.Fatal("-reader bcp работает только с -format binary")
-		}
-		login, err := parseBcpDSN(msDSN)
-		if err != nil {
-			log.Fatal(err)
-		}
-		bcpLogin = login
-		if _, err := exec.LookPath(bcpPath); err != nil {
-			log.Fatalf("-reader bcp: %v", err)
-		}
+	if err := setupBcp(msDSN); err != nil {
+		log.Fatal(err)
 	}
 	pgCfg, err := pgxpool.ParseConfig(pgDSN)
 	if err != nil {
@@ -312,4 +360,30 @@ func main() {
 	default:
 		log.Fatalf("неизвестный режим %q", *mode)
 	}
+}
+
+// setupBcp — проверки и параметры входа для -reader bcp (ничего не делает при -reader driver).
+func setupBcp(msDSN string) error {
+	if readerKind != "bcp" {
+		return nil
+	}
+	if !copyBinary {
+		return errors.New("-reader bcp работает только с -format binary")
+	}
+	path, err := exec.LookPath(bcpPath)
+	if err != nil {
+		return fmt.Errorf("-reader bcp: %v", err)
+	}
+	bcpPath = path
+	major, err := bcpMajorVersion(bcpPath)
+	if err != nil {
+		return fmt.Errorf("-reader bcp: %v", err)
+	}
+	login, err := parseBcpDSN(msDSN, major)
+	if err != nil {
+		return err
+	}
+	bcpLogin = login
+	log.Printf("-reader bcp: %s (версия %d)", bcpPath, major)
+	return nil
 }

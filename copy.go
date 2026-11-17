@@ -177,7 +177,28 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 	defer cancel()
 	pr, pw := io.Pipe()
 	var n int64
-	if copyBinary {
+	if relay != nil {
+		go func() {
+			bw := bufio.NewWriterSize(pw, 1<<20)
+			bw.Write(binHeader)
+			trailer, err := relay.fetch(ctx, tk, off, func(block []byte, rows int64) error {
+				st.rows.Add(rows)
+				_, writeErr := bw.Write(block)
+				blockPool.Put(block[:0])
+				return writeErr
+			})
+			n = trailer.Rows
+			fx.nulChars += trailer.NulChars
+			if err == nil {
+				bw.Write([]byte{0xff, 0xff})
+				err = bw.Flush()
+			}
+			if err != nil {
+				err = fmt.Errorf("%s: %w", t.Name, err)
+			}
+			pw.CloseWithError(err)
+		}()
+	} else if copyBinary {
 		source, err := openRowSource(ctx, db, tk, off, &fx)
 		if err != nil {
 			return 0, err

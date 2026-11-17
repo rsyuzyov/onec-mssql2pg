@@ -120,6 +120,24 @@ func newBlock() []byte { return blockPool.Get().([]byte)[:0] }
 func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, fx *fixes) (int64, error) {
 	t := tk.T
 	ctx := tw.ctx
+	if relay != nil {
+		// Блоки читатель у источника собирает так же — целыми строками; пересылаются как есть.
+		trailer, err := relay.fetch(ctx, tk, yearOffset, func(block []byte, rows int64) error {
+			st.rows.Add(rows)
+			select {
+			case tw.blocks <- block:
+				return nil
+			case <-ctx.Done():
+				blockPool.Put(block[:0])
+				return ctx.Err()
+			}
+		})
+		fx.nulChars += trailer.NulChars
+		if err != nil {
+			return trailer.Rows, fmt.Errorf("%s: %w", t.Name, err)
+		}
+		return trailer.Rows, nil
+	}
 	source, err := openRowSource(ctx, db, tk, yearOffset, fx)
 	if err != nil {
 		return 0, err
