@@ -75,7 +75,7 @@ func startTestServer(t *testing.T, server *relayServer, listener net.Listener) {
 func newTestPair(t *testing.T, rows, failAt int, compress string) (*relayServer, *relayClient) {
 	t.Helper()
 	token := []byte("test-token-0123456789")
-	server := &relayServer{token: token, openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes) (rowSource, error) {
+	server := &relayServer{token: token, openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
 		fx.nulChars = 3
 		return &fakeSource{total: rows, failAt: failAt}, nil
 	}}
@@ -219,7 +219,7 @@ func (conn *cutConn) Write(data []byte) (int, error) {
 
 func TestRelayCutConnectionIsError(t *testing.T) {
 	token := []byte("test-token-0123456789")
-	server := &relayServer{token: token, openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes) (rowSource, error) {
+	server := &relayServer{token: token, openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
 		return &fakeSource{total: 200000}, nil
 	}}
 	for _, limit := range []int{10, 200, 100000, 600000} {
@@ -399,5 +399,42 @@ func TestChooseReader(t *testing.T) {
 	choice, _ := chooseReader("auto", true, dsn, missing)
 	if !strings.Contains(choice.note, "bcp не найден") || !strings.Contains(choice.note, "чтение драйвером") {
 		t.Errorf("строка журнала: %q", choice.note)
+	}
+}
+
+// Предел приема у заливки и отдачи у читателя: поток идет не быстрее заданного, данные целы,
+// а MAXDOP и приоритет доходят до читателя в запросе.
+func TestRelayRateLimitAndTuning(t *testing.T) {
+	const rowCount = 30000 // ~2 МБ без сжатия
+	expected := expectedRows(rowCount)
+	for _, side := range []string{"client", "server"} {
+		t.Run(side, func(t *testing.T) {
+			server, client := newTestPair(t, rowCount, 0, "none")
+			var gotTuning readTuning
+			plainOpen := server.openSource
+			server.openSource = func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
+				gotTuning = tuning
+				return plainOpen(ctx, task, yearOffset, fx, tuning)
+			}
+			limit := float64(len(expected)) / 0.6 // весь поток — около 0,6 с
+			client.tuning = readTuning{maxDop: 1, lowPriority: true}
+			if side == "client" {
+				client.tuning.limiter = newRateLimiter(limit)
+			} else {
+				server.limiter = newRateLimiter(limit)
+			}
+			started := time.Now()
+			received, _, _, err := collect(client)
+			elapsed := time.Since(started)
+			if err != nil || !bytes.Equal(received, expected) {
+				t.Fatalf("ошибка %v, получено %d байт из %d", err, len(received), len(expected))
+			}
+			if elapsed < 400*time.Millisecond {
+				t.Fatalf("%d байт при пределе %.0f байт/с пришли за %s — предел не держится", len(expected), limit, elapsed)
+			}
+			if gotTuning.maxDop != 1 || !gotTuning.lowPriority {
+				t.Fatalf("до читателя дошло %+v", gotTuning)
+			}
+		})
 	}
 }

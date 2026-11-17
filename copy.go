@@ -199,7 +199,7 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 			pw.CloseWithError(err)
 		}()
 	} else if copyBinary {
-		source, err := openRowSource(ctx, db, tk, off, &fx)
+		source, err := openRowSource(ctx, db, tk, off, &fx, directTuning)
 		if err != nil {
 			return 0, err
 		}

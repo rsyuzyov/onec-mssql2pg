@@ -138,7 +138,7 @@ func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, f
 		}
 		return trailer.Rows, nil
 	}
-	source, err := openRowSource(ctx, db, tk, yearOffset, fx)
+	source, err := openRowSource(ctx, db, tk, yearOffset, fx, directTuning)
 	if err != nil {
 		return 0, err
 	}

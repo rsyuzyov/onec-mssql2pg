@@ -71,7 +71,38 @@ func main() {
 	serviceTables := flag.Bool("service", true, "verify-counts: сверять и служебные таблицы (без «_» в начале и _yearoffset), которые есть в обеих базах; -only/-exclude на них не действуют")
 	sampleSize := flag.Int("sample", 20, "verify-binarydata: ссылок 0x0201<guid> на колонку-хранилище")
 	sampleTimeout := flag.Int("sample-timeout", 60, "verify-binarydata: секунд на просмотр одной колонки (колонка без ссылок читается целиком)")
+	profileName := flag.String("profile", "", "plan, copy: профиль агрессивности gentle | balanced | max; copy без профиля — прежнее поведение (параметры только из флагов), plan по умолчанию — balanced")
+	sourceCPULimit := flag.String("source-cpu-limit", "", "plan, copy -profile: доля свободного ЦП источника на заливку (25%, 0.25, none) — вместо значения профиля")
+	netLimitText := flag.String("net-limit", "", "plan, copy, serve: предел сети — 40% или 0.4 (доля канала, нужна ширина: -link или замер), 50 или 50MB/s (МБ/с), 400mbit; none — без предела")
+	linkText := flag.String("link", "", "plan, copy, serve: ширина канала между источником и PostgreSQL, например 1gbit, 10gbit, 125MB/s")
+	planJSON := flag.String("plan-json", "", "plan: записать опись, замер и планы всех профилей в файл JSON (для copy -plan-file)")
+	planFilePath := flag.String("plan-file", "", "copy -profile: взять опись и замер из файла plan -plan-json, без нового замера")
+	probeSeconds := flag.Int("probe-seconds", 10, "plan, copy -profile: секунд на ступень пробного замера (0 — без замера)")
+	lowPriority := flag.Bool("low-priority", false, "serve: читатель и его bcp с низким приоритетом (Windows BelowNormal, Linux nice 10)")
 	flag.Parse()
+	explicitFlags := map[string]bool{}
+	flag.Visit(func(setFlag *flag.Flag) { explicitFlags[setFlag.Name] = true })
+	if *profileName != "" {
+		if _, known := profiles[*profileName]; !known {
+			log.Fatalf("-profile: gentle | balanced | max, получено %q", *profileName)
+		}
+	}
+	linkBytes := 0.0
+	if *linkText != "" {
+		parsedLink, err := parseLink(*linkText)
+		if err != nil {
+			log.Fatal(err)
+		}
+		linkBytes = parsedLink
+	}
+	var netLimitOverride netLimitSpec
+	if *netLimitText != "" {
+		parsedLimit, err := parseNetLimit(*netLimitText)
+		if err != nil {
+			log.Fatal(err)
+		}
+		netLimitOverride = parsedLimit
+	}
 	if *envStdin {
 		if err := readEnvFromStdin(os.Stdin); err != nil {
 			log.Fatal(err)
@@ -102,7 +133,7 @@ func main() {
 		if msDSN == "" {
 			log.Fatal("serve: нужна переменная окружения MSSQL_DSN")
 		}
-		if err := setupBcp(msDSN, *mode); err != nil {
+		if _, err := setupBcp(msDSN, *mode); err != nil {
 			log.Fatal(err)
 		}
 		db, err := sql.Open("sqlserver", msDSN)
@@ -111,6 +142,20 @@ func main() {
 		}
 		db.SetMaxOpenConns(*relayStreams + 2)
 		defer db.Close()
+		if *lowPriority || *profileName == "gentle" {
+			if err := lowerOwnPriority(); err != nil {
+				log.Printf("низкий приоритет: %v", err)
+			} else {
+				log.Print("читатель работает с низким приоритетом (bcp наследует)")
+			}
+		}
+		serveLimit := netLimitOverride.BytesPerSecond
+		if netLimitOverride.Fraction > 0 {
+			if linkBytes == 0 {
+				log.Fatal("serve: -net-limit долей канала требует -link (ширина канала)")
+			}
+			serveLimit = netLimitOverride.Fraction * linkBytes
+		}
 		if *exitOnEOF {
 			// sshd в Windows не снимает процессы сеанса при обрыве, а stdin при этом закрывается.
 			go func() {
@@ -119,14 +164,14 @@ func main() {
 				os.Exit(0)
 			}()
 		}
-		if err := runRelayServe(ctx, db, *listen, *relayAllow, *relayCert, *relayKey, *relayStreams); err != nil {
+		if err := runRelayServe(ctx, db, *listen, *relayAllow, *relayCert, *relayKey, *relayStreams, serveLimit); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 	if *relayAddress != "" {
-		if *mode != "copy" {
-			log.Fatal("-relay — только для -mode copy")
+		if *mode != "copy" && *mode != "plan" {
+			log.Fatal("-relay — только для -mode copy и plan")
 		}
 		if !copyBinary {
 			log.Fatal("-relay работает только с -format binary")
@@ -143,14 +188,19 @@ func main() {
 	if pgDSN == "" || (needMs && msDSN == "") || (*mode == "verify-pg" && refDSN == "") {
 		log.Fatal("нужны переменные окружения MSSQL_DSN и PG_DSN (для verify-pg — PG_DSN и PG_REF_DSN)")
 	}
-	if err := setupBcp(msDSN, *mode); err != nil {
+	readerNote, err := setupBcp(msDSN, *mode)
+	if err != nil {
 		log.Fatal(err)
 	}
+	usePlan := *mode == "plan" || (*mode == "copy" && *profileName != "")
 	pgCfg, err := pgxpool.ParseConfig(pgDSN)
 	if err != nil {
 		log.Fatal(err)
 	}
 	pgCfg.MaxConns = int32(*workers + 2)
+	if usePlan {
+		pgCfg.MaxConns = int32(max(*workers, 64) + 2) // потоков по плану пока не знаем; соединения открываются по нужде
+	}
 	pg, err := pgxpool.NewWithConfig(ctx, pgCfg)
 	if err != nil {
 		log.Fatal(err)
@@ -228,6 +278,9 @@ func main() {
 		log.Fatal(err)
 	}
 	db.SetMaxOpenConns(*workers + 2)
+	if usePlan {
+		db.SetMaxOpenConns(max(*workers, 64) + 2)
+	}
 	defer db.Close()
 
 	msCols, counts, keys, sizes, err := loadMs(ctx, db)
@@ -275,17 +328,55 @@ func main() {
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Rows > tables[j].Rows })
 	log.Printf("таблиц к переносу: %d, строк по статистике: %d, сдвиг лет: %d", len(tables), total, *yearOffset)
 
+	overrides := planOverrides{NetLimit: netLimitOverride}
+	if explicitFlags["workers"] {
+		overrides.Workers = *workers
+	}
+	if explicitFlags["compress"] {
+		overrides.Compress = *compress
+	}
+	if explicitFlags["split-mb"] {
+		overrides.SplitMB = *splitMB
+	}
+	if explicitFlags["split-rows"] {
+		overrides.SplitRows = *splitRows
+	}
+	if explicitFlags["readers-per-table"] {
+		overrides.ReadersPerTable = *perTable
+	}
+	if *sourceCPULimit != "" {
+		share, err := parseShare("-source-cpu-limit", *sourceCPULimit)
+		if err != nil {
+			log.Fatal(err)
+		}
+		overrides.SourceCPUShare, overrides.SourceCPUSet = share, true
+	}
+	planContext := planRunContext{db: db, pg: pg, tables: tables, readerNote: readerNote, linkBytes: linkBytes,
+		probeSeconds: *probeSeconds, yearOffset: *yearOffset, overrides: overrides}
+
 	switch *mode {
 	case "plan":
-		for i, t := range tables {
-			if i >= 30 {
-				break
+		selected := *profileName
+		if selected == "" {
+			selected = "balanced"
+		}
+		inputs := planContext.gather(ctx, profiles[selected])
+		printInputs(os.Stdout, inputs)
+		plans := map[string]planResult{}
+		for _, name := range profileOrder {
+			plans[name] = computePlan(inputs, profiles[name], overrides, relay != nil)
+			printPlan(os.Stdout, plans[name], name == selected)
+		}
+		fmt.Printf("\nЗаливка по плану %s: onec-mssql2pg %s", selected, plans[selected].commandLine(relay != nil))
+		if *planJSON != "" {
+			fmt.Printf(" -plan-file %s", *planJSON)
+		}
+		fmt.Println()
+		if *planJSON != "" {
+			if err := writePlanFile(*planJSON, inputs, plans); err != nil {
+				log.Fatal(err)
 			}
-			var ks []string
-			for _, k := range t.Keys {
-				ks = append(ks, k.Name)
-			}
-			fmt.Printf("%-40s %14d  ключ %s\n", t.Name, t.Rows, strings.Join(ks, ","))
+			log.Printf("план записан в %s", *planJSON)
 		}
 	case "splits":
 		for _, t := range tables {
@@ -299,6 +390,54 @@ func main() {
 			}
 		}
 	case "copy":
+		if *profileName != "" {
+			spec := profiles[*profileName]
+			var inputs planInputs
+			if *planFilePath != "" {
+				inputs, err = readPlanFile(*planFilePath)
+				if err != nil {
+					log.Fatal(err)
+				}
+				if linkBytes > 0 {
+					inputs.LinkBytesPerSecond = linkBytes
+				}
+				log.Printf("план: опись и замер из %s (%s)", *planFilePath, inputs.CreatedAt.Local().Format("02.01.2006 15:04"))
+			} else {
+				inputs = planContext.gather(ctx, spec)
+				printInputs(os.Stderr, inputs)
+			}
+			result := computePlan(inputs, spec, overrides, relay != nil)
+			printPlan(os.Stderr, result, true)
+			*workers, *splitMB, *splitRows, *perTable = result.Workers, result.SplitMB, result.SplitRows, result.ReadersPerTable
+			db.SetMaxOpenConns(*workers + 2)
+			tuning := readTuning{maxDop: result.MaxDop, lowPriority: result.LowPriority, limiter: newRateLimiter(result.NetLimitBytesPerSecond)}
+			if relay != nil {
+				relay.compress = result.Compress
+				relay.tuning = tuning
+			} else {
+				directTuning = tuning
+			}
+			if result.PGPrepare && planContext.walLevel(ctx) != "minimal" {
+				log.Print("профиль max: PostgreSQL не в режиме заливки (wal_level не minimal) — быстрее после -mode prepare")
+			}
+			log.Printf("план %s: потоков %d, сжатие %s, предел сети %s, MAXDOP %d, низкий приоритет bcp: %v",
+				result.Profile, result.Workers, result.Compress, formatRate(result.NetLimitBytesPerSecond), result.MaxDop, result.LowPriority)
+		} else if netLimitOverride.Set || linkBytes > 0 {
+			// Без профиля -net-limit тоже действует: МБ/с — как есть, доля — от -link.
+			limit := netLimitOverride.BytesPerSecond
+			if netLimitOverride.Fraction > 0 {
+				if linkBytes == 0 {
+					log.Fatal("-net-limit долей канала без -profile требует -link")
+				}
+				limit = netLimitOverride.Fraction * linkBytes
+			}
+			if relay != nil {
+				relay.tuning.limiter = newRateLimiter(limit)
+			} else {
+				directTuning.limiter = newRateLimiter(limit)
+			}
+			log.Printf("предел сети: %s", formatRate(limit))
+		}
 		if err := runCopy(ctx, db, pg, tables, copyOpts{workers: *workers, splitRows: *splitRows, splitMB: *splitMB,
 			yearOffset: *yearOffset, truncate: *truncate, unloggedSplit: *unloggedSplit, phase: *phase, fanin: *fanin, perTable: *perTable,
 			shardK: shardK, shardN: shardN}); err != nil {
@@ -359,12 +498,15 @@ func main() {
 	}
 }
 
-// setupBcp выбирает, чем читать строки таблиц (copy и serve), и готовит вход для bcp. Остальные режимы
-// (verify, delta, cdc) читают драйвером всегда.
-func setupBcp(msDSN, mode string) error {
-	if mode != "copy" && mode != "serve" {
+// setupBcp выбирает, чем читать строки таблиц (copy, plan и serve), и готовит вход для bcp. Остальные
+// режимы (verify, delta, cdc) читают драйвером всегда. note — почему auto ушел на драйвер.
+func setupBcp(msDSN, mode string) (note string, err error) {
+	if mode != "copy" && mode != "serve" && mode != "plan" {
 		readerKind = "driver"
-		return nil
+		return "", nil
+	}
+	if relay != nil {
+		return "строки читает читатель у источника (-relay)", nil
 	}
 	probe := func() (string, int, error) {
 		path, err := exec.LookPath(bcpPath)
@@ -376,16 +518,17 @@ func setupBcp(msDSN, mode string) error {
 	}
 	choice, err := chooseReader(readerKind, copyBinary, msDSN, probe)
 	if err != nil {
-		return err
+		return "", err
 	}
 	readerKind, bcpLogin = choice.kind, choice.login
 	if choice.kind == "bcp" {
 		bcpPath = choice.path
 		log.Printf("чтение через bcp: %s (версия %d)", bcpPath, choice.major)
+		return fmt.Sprintf("bcp %d", choice.major), nil
 	} else if choice.note != "" {
 		log.Print(choice.note)
 	}
-	return nil
+	return choice.note, nil
 }
 
 // readerChoice — итог выбора способа чтения.

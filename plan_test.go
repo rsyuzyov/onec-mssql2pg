@@ -1,0 +1,247 @@
+package main
+
+import (
+	"math"
+	"strings"
+	"testing"
+)
+
+const megabyte = 1 << 20
+
+// standInputs — входы, похожие на стенд: источник 12 ядер, утилита и PG на одном хосте 16 ядер,
+// одиночный поток bcp ~520 тыс. строк/с и ~53 МБ/с, полка сети 1 Гбит/с на двух потоках.
+func standInputs() planInputs {
+	return planInputs{
+		ProbeProfile: "max",
+		Source:       sourceInfo{Cores: 12, MemoryMB: 24575, IdlePercent: 88, SQLPercent: 1},
+		Utility:      hostInfo{Cores: 16, MemoryMB: 32768, AvailableMB: 32000, LoadAverage: -1},
+		PG:           pgInfo{Local: true, MaxConnections: 100, UsedConnections: 6, SharedBuffersMB: 8192, WalLevel: "replica", Cores: 16, MemoryMB: 32768},
+		Tables:       tablesInfo{Count: 1576, Rows: 625_000_000, SizeMB: 180_000},
+		Reader:       "bcp",
+		Probe: probeResult{Table: "_accumrg4123", CompressionRatio: 5.4, Steps: []probeStep{
+			{Threads: 1, RowsPerSecond: 520_000, RawBytesPerSecond: 60 * megabyte, WireBytesPerSecond: 53 * megabyte, UtilityCores: 1.6, SourceSQLCores: 0.12},
+			{Threads: 2, RowsPerSecond: 980_000, RawBytesPerSecond: 118 * megabyte, WireBytesPerSecond: 106 * megabyte, UtilityCores: 3.1, SourceSQLCores: 0.25},
+			{Threads: 4, RowsPerSecond: 1_030_000, RawBytesPerSecond: 124 * megabyte, WireBytesPerSecond: 111 * megabyte, UtilityCores: 3.4, SourceSQLCores: 0.27},
+			{Threads: 8, RowsPerSecond: 1_040_000, RawBytesPerSecond: 125 * megabyte, WireBytesPerSecond: 112 * megabyte, UtilityCores: 3.6, SourceSQLCores: 0.3},
+		}},
+	}
+}
+
+func hasWarning(result planResult, fragment string) bool {
+	for _, warning := range result.Warnings {
+		if strings.Contains(warning, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestComputePlan(t *testing.T) {
+	cases := []struct {
+		name        string
+		profile     string
+		relay       bool
+		mutate      func(inputs *planInputs)
+		overrides   planOverrides
+		workers     int
+		compress    string
+		netLimitMB  float64 // 0 — без предела
+		bottleneck  string
+		maxDop      int
+		lowPriority bool
+		prepare     bool
+		warning     string
+		limitedBy   string // чем ограничены потоки (в причине строки -workers)
+	}{
+		{name: "упор в сеть, max без читателя — потоков по полке и совет про -relay", profile: "max",
+			workers: 2, compress: "none", bottleneck: "сеть", prepare: true, warning: "-relay", limitedBy: "замер"},
+		{name: "упор в сеть, max с читателем — сжатие снимает полку", profile: "max", relay: true,
+			workers: 16, compress: "fastest", bottleneck: "сеть", prepare: true, limitedBy: "ядра утилиты"},
+		{name: "упор в сеть, balanced — 70 % канала", profile: "balanced",
+			workers: 2, compress: "none", netLimitMB: 0.70 * 1e9 / 8 * linkPayloadShare / megabyte, bottleneck: "сеть"},
+		{name: "gentle — 40 % канала, MAXDOP 1, низкий приоритет", profile: "gentle",
+			workers: 1, compress: "none", netLimitMB: 0.40 * 1e9 / 8 * linkPayloadShare / megabyte, bottleneck: "сеть",
+			maxDop: 1, lowPriority: true, limitedBy: "сеть"},
+		{name: "упор в ЦП источника", profile: "balanced",
+			mutate: func(inputs *planInputs) {
+				inputs.Source.Cores, inputs.Source.IdlePercent = 4, 35
+				for index := range inputs.Probe.Steps {
+					inputs.Probe.Steps[index].SourceSQLCores = 0.5 * float64(inputs.Probe.Steps[index].Threads)
+				}
+				inputs.Probe.Steps = inputs.Probe.Steps[:2]
+				inputs.Probe.Steps[1].RowsPerSecond, inputs.Probe.Steps[1].WireBytesPerSecond = 1_040_000, 60*megabyte
+				inputs.LinkBytesPerSecond = 10e9 / 8 * linkPayloadShare
+			},
+			workers: 1, compress: "none", netLimitMB: 0.70 * 10e9 / 8 * linkPayloadShare / megabyte, limitedBy: "ЦП источника",
+			warning: "источник занят"},
+		{name: "мало ядер утилиты", profile: "balanced",
+			mutate: func(inputs *planInputs) {
+				inputs.Utility.Cores, inputs.PG.Cores = 2, 2
+				inputs.LinkBytesPerSecond = 10e9 / 8 * linkPayloadShare
+				inputs.Probe.Steps = inputs.Probe.Steps[:1]
+			},
+			workers: 1, compress: "none", netLimitMB: 0.70 * 10e9 / 8 * linkPayloadShare / megabyte, limitedBy: "ядра утилиты"},
+		{name: "явные флаги важнее профиля", profile: "gentle",
+			overrides: planOverrides{Workers: 6, NetLimit: netLimitSpec{Set: true, BytesPerSecond: 30 * megabyte}},
+			workers:   6, compress: "none", netLimitMB: 30, bottleneck: "сеть", maxDop: 1, lowPriority: true, limitedBy: "задан -workers"},
+		{name: "без замера — значение профиля", profile: "max",
+			mutate:  func(inputs *planInputs) { inputs.Probe = probeResult{Skipped: "-probe-seconds 0"} },
+			workers: 64, compress: "none", prepare: true, warning: "замера нет", limitedBy: "соединения PG"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			inputs := standInputs()
+			if testCase.mutate != nil {
+				testCase.mutate(&inputs)
+			}
+			result := computePlan(inputs, profiles[testCase.profile], testCase.overrides, testCase.relay)
+			report := func() string {
+				var text strings.Builder
+				printPlan(&text, result, true)
+				return text.String()
+			}
+			if result.Workers != testCase.workers {
+				t.Errorf("потоков %d, ожидалось %d\n%s", result.Workers, testCase.workers, report())
+			}
+			if result.Compress != testCase.compress {
+				t.Errorf("сжатие %q, ожидалось %q\n%s", result.Compress, testCase.compress, report())
+			}
+			if gotMB := result.NetLimitBytesPerSecond / megabyte; math.Abs(gotMB-testCase.netLimitMB) > 0.5 {
+				t.Errorf("предел сети %.1f МБ/с, ожидалось %.1f\n%s", gotMB, testCase.netLimitMB, report())
+			}
+			if testCase.bottleneck != "" && result.Bottleneck != testCase.bottleneck {
+				t.Errorf("упор %q, ожидался %q", result.Bottleneck, testCase.bottleneck)
+			}
+			if result.MaxDop != testCase.maxDop || result.LowPriority != testCase.lowPriority || result.PGPrepare != testCase.prepare {
+				t.Errorf("MAXDOP %d, приоритет %v, prepare %v; ожидалось %d, %v, %v", result.MaxDop, result.LowPriority, result.PGPrepare,
+					testCase.maxDop, testCase.lowPriority, testCase.prepare)
+			}
+			if testCase.warning != "" && !hasWarning(result, testCase.warning) {
+				t.Errorf("нет предупреждения %q\n%s", testCase.warning, report())
+			}
+			if testCase.limitedBy != "" && !strings.Contains(result.Lines[0].Reason, testCase.limitedBy) &&
+				!strings.Contains(planLineValue(result, "-workers"), testCase.limitedBy) {
+				t.Errorf("потоки ограничены не тем: %s\n%s", planLineValue(result, "-workers"), report())
+			}
+		})
+	}
+}
+
+func planLineValue(result planResult, name string) string {
+	for _, line := range result.Lines {
+		if line.Name == name {
+			return line.Reason
+		}
+	}
+	return ""
+}
+
+// Стенд 17.11: широкая таблица, один поток bcp уже упирается в канал 1 Гбит/с (поток bcp на 5–10 % больше TDS).
+func TestComputePlanOneThreadFillsLink(t *testing.T) {
+	inputs := standInputs()
+	inputs.ProbeProfile = "gentle"
+	inputs.Probe.Steps = []probeStep{
+		{Threads: 1, RowsPerSecond: 238_000, RawBytesPerSecond: 121 * megabyte, WireBytesPerSecond: 120.9 * megabyte, UtilityCores: 1.12, SourceSQLCores: 0.39},
+		{Threads: 2, RowsPerSecond: 253_000, RawBytesPerSecond: 121.8 * megabyte, WireBytesPerSecond: 121.7 * megabyte, UtilityCores: 1.27, SourceSQLCores: 0.47},
+	}
+	result := computePlan(inputs, profiles["gentle"], planOverrides{}, false)
+	if result.Bottleneck != "сеть" || result.Workers != 1 || math.Abs(result.NetLimitBytesPerSecond/megabyte-44.8) > 0.2 {
+		t.Fatalf("упор %q, потоков %d, предел %.1f МБ/с", result.Bottleneck, result.Workers, result.NetLimitBytesPerSecond/megabyte)
+	}
+}
+
+// Через читатель со сжатием малый поток в сети — не «канал занят», и про драйвер не предупреждаем.
+func TestComputePlanRelayWarnings(t *testing.T) {
+	inputs := standInputs()
+	inputs.Reader, inputs.RelayAddress, inputs.LinkBytesPerSecond = "relay", "reader:5480", 1e9/8*linkPayloadShare
+	inputs.Probe = probeResult{ThroughRelay: true, RelayCompress: "fastest", CompressionRatio: 7.5, Steps: []probeStep{
+		{Threads: 1, RowsPerSecond: 257_000, RawBytesPerSecond: 130 * megabyte, WireBytesPerSecond: 18 * megabyte, UtilityCores: 0.24, SourceSQLCores: 0.5},
+		{Threads: 2, RowsPerSecond: 446_000, RawBytesPerSecond: 227 * megabyte, WireBytesPerSecond: 31 * megabyte, UtilityCores: 0.32, SourceSQLCores: 1.2},
+		{Threads: 4, RowsPerSecond: 474_000, RawBytesPerSecond: 215 * megabyte, WireBytesPerSecond: 27 * megabyte, UtilityCores: 0.28, SourceSQLCores: 1.25},
+	}}
+	result := computePlan(inputs, profiles["balanced"], planOverrides{}, true)
+	if hasWarning(result, "канал занят") || hasWarning(result, "драйвером") {
+		t.Fatalf("лишние предупреждения: %v", result.Warnings)
+	}
+	if result.Compress != "fastest" || result.Workers != 2 {
+		t.Fatalf("сжатие %q, потоков %d", result.Compress, result.Workers)
+	}
+}
+
+func TestComputePlanSharedSourceWarning(t *testing.T) {
+	inputs := standInputs()
+	inputs.Source.OtherDatabases = []dbActivity{{Name: "erp", Sessions: 40, Running: 3}}
+	inputs.Source.SameDBSessions = 2
+	result := computePlan(inputs, profiles["gentle"], planOverrides{}, false)
+	if !hasWarning(result, "вытесняет кэш") || !hasWarning(result, "чужих сеансов") {
+		t.Fatalf("нет предупреждений об общем источнике: %v", result.Warnings)
+	}
+}
+
+func TestComputePlanIndexMemory(t *testing.T) {
+	result := computePlan(standInputs(), profiles["max"], planOverrides{}, false)
+	// (32768 − 8192) / (16 × 2) = 768 МБ
+	if result.IndexWorkers != 16 || result.MaintenanceWorkMemMB != 768 {
+		t.Fatalf("индексы: потоков %d, maintenance_work_mem %d", result.IndexWorkers, result.MaintenanceWorkMemMB)
+	}
+	gentle := computePlan(standInputs(), profiles["gentle"], planOverrides{}, false)
+	if gentle.IndexWorkers != 8 || gentle.MaintenanceWorkMemMB != 1536 {
+		t.Fatalf("gentle индексы: потоков %d, maintenance_work_mem %d", gentle.IndexWorkers, gentle.MaintenanceWorkMemMB)
+	}
+}
+
+func TestSaturation(t *testing.T) {
+	steps := []probeStep{{Threads: 1, RowsPerSecond: 100}, {Threads: 2, RowsPerSecond: 190}, {Threads: 4, RowsPerSecond: 360}}
+	if threads, _, saturated := saturationOf(steps); saturated || threads != 4 {
+		t.Fatalf("рост до 4 без полки: %d %v", threads, saturated)
+	}
+	steps = append(steps, probeStep{Threads: 8, RowsPerSecond: 380})
+	if threads, plateau, saturated := saturationOf(steps); !saturated || threads != 4 || plateau.Threads != 8 {
+		t.Fatalf("полка на 4: %d %v %d", threads, saturated, plateau.Threads)
+	}
+}
+
+func TestParseQuantities(t *testing.T) {
+	link, err := parseLink("1gbit")
+	if err != nil || math.Abs(link-117.5e6) > 1e5 {
+		t.Fatalf("1gbit: %v %v", link, err)
+	}
+	if link, _ := parseLink("125MB/s"); link != 125*megabyte {
+		t.Fatalf("125MB/s: %v", link)
+	}
+	if _, err := parseLink("быстро"); err == nil {
+		t.Fatal("ожидалась ошибка")
+	}
+	limitCases := map[string]netLimitSpec{
+		"40%":     {Set: true, Fraction: 0.4},
+		"0.4":     {Set: true, Fraction: 0.4},
+		"50":      {Set: true, BytesPerSecond: 50 * megabyte},
+		"50MB/s":  {Set: true, BytesPerSecond: 50 * megabyte},
+		"400mbit": {Set: true, BytesPerSecond: 50e6},
+		"none":    {Set: true},
+	}
+	for text, expected := range limitCases {
+		got, err := parseNetLimit(text)
+		if err != nil || math.Abs(got.Fraction-expected.Fraction) > 1e-9 || math.Abs(got.BytesPerSecond-expected.BytesPerSecond) > 1 {
+			t.Errorf("-net-limit %s: %+v %v, ожидалось %+v", text, got, err, expected)
+		}
+	}
+	shareCases := map[string]float64{"25%": 0.25, "0.25": 0.25, "25": 0.25, "none": 0}
+	for text, expected := range shareCases {
+		if got, err := parseShare("-source-cpu-limit", text); err != nil || math.Abs(got-expected) > 1e-9 {
+			t.Errorf("%s: %v %v", text, got, err)
+		}
+	}
+}
+
+func TestQueryHint(t *testing.T) {
+	task := Task{T: &Table{MsName: "_T1", Cols: []Col{{Name: "_fld1", MsName: "_Fld1", MsType: "int", PgType: "int4"}}}, Where: "[_Fld1] > 5"}
+	query, _, _ := bcpPlan(task, 0, &fixes{}, readTuning{maxDop: 1})
+	if !strings.HasSuffix(query, "where [_Fld1] > 5 option (maxdop 1)") {
+		t.Fatalf("запрос без MAXDOP: %s", query)
+	}
+	query, _, _ = bcpPlan(task, 0, &fixes{}, readTuning{})
+	if strings.Contains(query, "option") {
+		t.Fatalf("лишняя подсказка: %s", query)
+	}
+}

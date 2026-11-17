@@ -74,6 +74,10 @@ type relayRequest struct {
 	Task       Task   `json:"task"`
 	YearOffset int    `json:"yearOffset"`
 	Compress   string `json:"compress"` // none | fastest | default | better | best
+	// Профиль бережного чтения (gentle): OPTION (MAXDOP n) и bcp с низким приоритетом. Читатель
+	// прежней версии эти поля не знает и просто читает как раньше.
+	MaxDop      int  `json:"maxDop,omitempty"`
+	LowPriority bool `json:"lowPriority,omitempty"`
 }
 
 // relayTrailer — итог части у читателя.
@@ -184,8 +188,9 @@ type relayServer struct {
 	tlsConfig  *tls.Config
 	maxStreams int
 	// openSource открывает строки задачи; в бою — openRowSource поверх локального MS SQL.
-	openSource func(ctx context.Context, task Task, yearOffset int, fx *fixes) (rowSource, error)
+	openSource func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error)
 	counters   relayCounters
+	limiter    *rateLimiter // -net-limit читателя: общий предел отдачи в сеть, байт/с (nil — без предела)
 }
 
 // parseAllowed разбирает список адресов и сетей через запятую (192.168.1.5, 10.0.0.0/8).
@@ -276,7 +281,11 @@ func (server *relayServer) handle(ctx context.Context, rawConn net.Conn, slots c
 	}
 	conn.SetDeadline(time.Now().Add(relayHandshakeTO))
 	input := bufio.NewReaderSize(conn, 64<<10)
-	output := bufio.NewWriterSize(conn, 1<<20)
+	var sink io.Writer = conn
+	if server.limiter != nil {
+		sink = &meteredWriter{ctx: ctx, target: conn, limiter: server.limiter}
+	}
+	output := bufio.NewWriterSize(sink, 1<<20)
 	fail := func(text string) {
 		writeFrame(output, frameError, []byte(text))
 		output.Flush()
@@ -343,6 +352,11 @@ func (server *relayServer) handle(ctx context.Context, rawConn net.Conn, slots c
 	trailer, wireBytes, err := server.stream(streamCtx, request, output)
 	task := request.Task
 	if err != nil {
+		if streamCtx.Err() != nil && ctx.Err() == nil {
+			// Заливка закрыла соединение сама (замер плана, отмена, ошибка записи у нее) — не ошибка читателя.
+			log.Printf("прервано заливкой %s [%d/%d]: прочитано %d строк", task.T.Name, task.Part, task.Parts, trailer.Rows)
+			return
+		}
 		log.Printf("ОШИБКА %s [%d/%d]: %v", task.T.Name, task.Part, task.Parts, err)
 		if streamCtx.Err() == nil {
 			fail(fmt.Sprintf("%s [%d/%d]: %v", task.T.Name, task.Part, task.Parts, err))
@@ -380,7 +394,7 @@ func (server *relayServer) stream(ctx context.Context, request relayRequest, out
 		defer encoder.Close()
 	}
 	var fx fixes
-	source, err := server.openSource(ctx, request.Task, request.YearOffset, &fx)
+	source, err := server.openSource(ctx, request.Task, request.YearOffset, &fx, readTuning{maxDop: request.MaxDop, lowPriority: request.LowPriority})
 	if err != nil {
 		return trailer, 0, err
 	}
@@ -488,7 +502,7 @@ func serverTLS(certFile, keyFile string) (*tls.Config, error) {
 }
 
 // runRelayServe — режим serve: слушает адрес и отдает части таблиц.
-func runRelayServe(ctx context.Context, db *sql.DB, listenAddress, allowList, certFile, keyFile string, maxStreams int) error {
+func runRelayServe(ctx context.Context, db *sql.DB, listenAddress, allowList, certFile, keyFile string, maxStreams int, netLimit float64) error {
 	if listenAddress == "" {
 		return errors.New("-listen: адрес и порт читателя, например 10.0.0.5:5480 (адрес — тот, что смотрит в сторону PostgreSQL)")
 	}
@@ -505,14 +519,16 @@ func runRelayServe(ctx context.Context, db *sql.DB, listenAddress, allowList, ce
 		return err
 	}
 	server := &relayServer{token: token, allowed: allowed, tlsConfig: tlsConfig, maxStreams: maxStreams,
-		openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes) (rowSource, error) {
-			return openRowSource(ctx, db, task, yearOffset, fx)
+		limiter: newRateLimiter(netLimit),
+		openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
+			return openRowSource(ctx, db, task, yearOffset, fx, tuning)
 		}}
 	listener, err := net.Listen("tcp", listenAddress)
 	if err != nil {
 		return err
 	}
-	log.Printf("читатель слушает %s (чтение: %s, TLS: %v, разрешено: %s)", listener.Addr(), readerKind, tlsConfig != nil, orAny(allowList))
+	log.Printf("читатель слушает %s (чтение: %s, TLS: %v, разрешено: %s, предел отдачи: %s)", listener.Addr(), readerKind, tlsConfig != nil,
+		orAny(allowList), formatRate(netLimit))
 	go func() {
 		tick := time.NewTicker(30 * time.Second)
 		defer tick.Stop()
@@ -544,6 +560,7 @@ type relayClient struct {
 	tlsConfig *tls.Config
 	compress  string
 	counters  relayCounters
+	tuning    readTuning // MAXDOP и приоритет — уходят читателю в запросе; limiter — предел приема по сети здесь
 }
 
 // relay — читатель, через которого заливка берет строки (nil — читает MS SQL сама).
@@ -576,26 +593,42 @@ func newRelayClient(address, compress, caFile, serverName string) (*relayClient,
 	return client, nil
 }
 
-// fetch читает часть у читателя и отдает блоки целых строк в onBlock (блок из blockPool переходит
-// во владение onBlock). Ошибка — если читатель сообщил о ней или соединение оборвалось до итога.
-func (client *relayClient) fetch(ctx context.Context, task Task, yearOffset int, onBlock func(block []byte, rows int64) error) (relayTrailer, error) {
-	var trailer relayTrailer
+// relaySession — соединение с читателем после взаимной проверки токена.
+type relaySession struct {
+	rawConn net.Conn
+	conn    net.Conn
+	input   *bufio.Reader
+	output  *bufio.Writer
+	stop    func() bool
+	wrap    func(error) error
+}
+
+func (session *relaySession) close() {
+	session.stop()
+	session.rawConn.Close()
+}
+
+// connect — подключение и приветствие: читатель свой (знает токен), и мы свои для него.
+func (client *relayClient) connect(ctx context.Context) (*relaySession, error) {
 	dialer := net.Dialer{Timeout: relayHandshakeTO, KeepAlive: 30 * time.Second}
 	rawConn, err := dialer.DialContext(ctx, "tcp", client.address)
 	if err != nil {
-		return trailer, fmt.Errorf("канал: %w", err)
+		return nil, fmt.Errorf("канал: %w", err)
 	}
-	defer rawConn.Close()
 	conn := rawConn
 	if client.tlsConfig != nil {
 		conn = tls.Client(rawConn, client.tlsConfig)
 	}
-	stop := context.AfterFunc(ctx, func() { rawConn.Close() })
-	defer stop()
+	session := &relaySession{rawConn: rawConn, conn: conn, stop: context.AfterFunc(ctx, func() { rawConn.Close() })}
 	conn.SetDeadline(time.Now().Add(relayHandshakeTO))
-	input := bufio.NewReaderSize(conn, 1<<20)
-	output := bufio.NewWriterSize(conn, 64<<10)
-	wrap := func(err error) error {
+	var wire io.Reader = conn
+	if client.tuning.limiter != nil {
+		// Прием придерживается — читатель упирается в окно TCP и сам сбавляет ход.
+		wire = &meteredReader{ctx: ctx, source: conn, limiter: client.tuning.limiter}
+	}
+	session.input = bufio.NewReaderSize(wire, 1<<20)
+	session.output = bufio.NewWriterSize(conn, 64<<10)
+	session.wrap = func(err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -604,35 +637,65 @@ func (client *relayClient) fetch(ctx context.Context, task Task, yearOffset int,
 		}
 		return fmt.Errorf("канал: %w", err)
 	}
-
+	fail := func(err error) (*relaySession, error) {
+		session.close()
+		return nil, err
+	}
+	input, output := session.input, session.output
 	kind, payload, err := readFrame(input, nil)
 	if err != nil {
-		return trailer, wrap(err)
+		return fail(session.wrap(err))
 	}
 	if kind == frameError {
-		return trailer, fmt.Errorf("читатель: %s", payload)
+		return fail(fmt.Errorf("читатель: %s", payload))
 	}
 	if kind != frameHello || len(payload) != len(relayMagic)+relayNonceSize || string(payload[:len(relayMagic)]) != relayMagic {
-		return trailer, errors.New("канал: на том конце не читатель onec-mssql2pg этой версии")
+		return fail(errors.New("канал: на том конце не читатель onec-mssql2pg этой версии"))
 	}
 	serverNonce := append([]byte(nil), payload[len(relayMagic):]...)
 	clientNonce := make([]byte, relayNonceSize)
 	rand.Read(clientNonce)
 	writeFrame(output, frameAuth, []byte(relayMagic), clientNonce, relayProof(client.token, "client", serverNonce, clientNonce))
 	if err := output.Flush(); err != nil {
-		return trailer, wrap(err)
+		return fail(session.wrap(err))
 	}
 	kind, payload, err = readFrame(input, nil)
 	if err != nil {
-		return trailer, wrap(err)
+		return fail(session.wrap(err))
 	}
 	if kind == frameError {
-		return trailer, fmt.Errorf("читатель: %s", payload)
+		return fail(fmt.Errorf("читатель: %s", payload))
 	}
 	if kind != frameAuthOK || !hmac.Equal(payload, relayProof(client.token, "server", serverNonce, clientNonce)) {
-		return trailer, errors.New("канал: читатель не подтвердил токен")
+		return fail(errors.New("канал: читатель не подтвердил токен"))
 	}
-	request, err := json.Marshal(relayRequest{Task: task, YearOffset: yearOffset, Compress: client.compress})
+	return session, nil
+}
+
+// ping — читатель доступен и токен подходит (запроса не шлет: читатель просто закроет соединение).
+func (client *relayClient) ping(ctx context.Context) error {
+	session, err := client.connect(ctx)
+	if err != nil {
+		return err
+	}
+	session.close()
+	return nil
+}
+
+// fetch читает часть у читателя и отдает блоки целых строк в onBlock (блок из blockPool переходит
+// во владение onBlock). Ошибка — если читатель сообщил о ней или соединение оборвалось до итога.
+func (client *relayClient) fetch(ctx context.Context, task Task, yearOffset int, onBlock func(block []byte, rows int64) error) (relayTrailer, error) {
+	var trailer relayTrailer
+	session, err := client.connect(ctx)
+	if err != nil {
+		return trailer, err
+	}
+	defer session.close()
+	conn, input, output, wrap := session.conn, session.input, session.output, session.wrap
+	var kind byte
+	var payload []byte
+	request, err := json.Marshal(relayRequest{Task: task, YearOffset: yearOffset, Compress: client.compress,
+		MaxDop: client.tuning.maxDop, LowPriority: client.tuning.lowPriority})
 	if err != nil {
 		return trailer, err
 	}

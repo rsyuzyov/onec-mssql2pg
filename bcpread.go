@@ -354,7 +354,7 @@ type bcpSource struct {
 
 // startBcp запускает bcp queryout для задачи. Пароль передается на stdin (bcp спрашивает его,
 // если нет -P), поэтому в списке процессов его не видно.
-func startBcp(ctx context.Context, query string, fields []bcpField, columnCount int) (*bcpSource, error) {
+func startBcp(ctx context.Context, query string, fields []bcpField, columnCount int, tuning readTuning) (*bcpSource, error) {
 	if bcpLogin == nil {
 		return nil, errors.New("-reader bcp: нет параметров входа")
 	}
@@ -383,6 +383,9 @@ func startBcp(ctx context.Context, query string, fields []bcpField, columnCount 
 	args = append(args, bcpLogin.extraArgs...)
 	source := &bcpSource{pipe: output, formatPath: formatFile.Name(), fields: fields, exited: make(chan struct{})}
 	source.command = exec.CommandContext(ctx, bcpPath, args...)
+	if tuning.lowPriority {
+		lowPriorityCommand(source.command)
+	}
 	source.command.Stdin = strings.NewReader(bcpLogin.password + "\n")
 	source.command.Stdout = &source.output
 	source.command.Stderr = &source.output
@@ -401,6 +404,10 @@ func startBcp(ctx context.Context, query string, fields []bcpField, columnCount 
 		source.abort()
 		<-source.exited
 		return nil, fmt.Errorf("bcp: %v: %s", err, bcpErrorText(decodeBcpOutput(source.output.String())))
+	}
+	if tuning.limiter != nil || tuning.counter != nil {
+		// Поток bcp по объему близок к TDS — его и меряем, и придерживаем.
+		stream = &meteredReader{ctx: ctx, source: stream, limiter: tuning.limiter, counter: tuning.counter}
 	}
 	source.reader = nativeReader{source: stream, buffer: make([]byte, 1<<20)}
 	binary.BigEndian.PutUint16(source.columnHead[:], uint16(columnCount))
@@ -622,7 +629,7 @@ func (reader *nativeReader) field(prefixLen int) ([]byte, error) {
 }
 
 // bcpPlan — SELECT и поля bcp задачи; ok=false — в таблице есть колонка, которую bcp-путь не знает.
-func bcpPlan(task Task, yearOffset int, fx *fixes) (query string, fields []bcpField, unsupported string) {
+func bcpPlan(task Task, yearOffset int, fx *fixes, tuning readTuning) (query string, fields []bcpField, unsupported string) {
 	table := task.T
 	exprs := make([]string, len(table.Cols))
 	fields = make([]bcpField, len(table.Cols))
@@ -637,7 +644,7 @@ func bcpPlan(task Task, yearOffset int, fx *fixes) (query string, fields []bcpFi
 	if task.Where != "" {
 		query += " where " + task.Where
 	}
-	return query, fields, ""
+	return query + tuning.queryHint(), fields, ""
 }
 
 // rowSource — строки задачи для двоичного COPY: из драйвера или из bcp.
@@ -655,6 +662,9 @@ type driverSource struct {
 	table      *Table
 	columnHead [2]byte
 	closed     bool
+	ctx        context.Context
+	tuning     readTuning
+	counted    countingWr // объем строк COPY — для ограничителя и замера (TDS драйвера не видно)
 }
 
 func (source *driverSource) writeRow(output wr) (bool, error) {
@@ -664,14 +674,72 @@ func (source *driverSource) writeRow(output wr) (bool, error) {
 	if err := source.rows.Scan(source.dests...); err != nil {
 		return false, err
 	}
-	output.Write(source.columnHead[:])
+	target := output
+	metered := source.tuning.limiter != nil || source.tuning.counter != nil
+	if metered {
+		source.counted.inner, source.counted.count = output, 0
+		target = &source.counted
+	}
+	target.Write(source.columnHead[:])
 	for index, encoder := range source.encoders {
-		if err := encoder(output); err != nil {
+		if err := encoder(target); err != nil {
 			return false, fmt.Errorf("%s: %w", source.table.Cols[index].Name, err)
+		}
+	}
+	if metered {
+		if source.tuning.counter != nil {
+			source.tuning.counter(source.counted.count)
+		}
+		if err := source.tuning.limiter.wait(source.ctx, source.counted.count); err != nil {
+			return false, err
 		}
 	}
 	return true, nil
 }
+
+// countingWr пропускает запись в inner и считает байты.
+type countingWr struct {
+	inner wr
+	count int
+}
+
+func (writer *countingWr) Write(chunk []byte) (int, error) {
+	writer.count += len(chunk)
+	return writer.inner.Write(chunk)
+}
+
+func (writer *countingWr) WriteByte(octet byte) error {
+	writer.count++
+	return writer.inner.WriteByte(octet)
+}
+
+func (writer *countingWr) WriteString(text string) (int, error) {
+	writer.count += len(text)
+	return writer.inner.WriteString(text)
+}
+
+func (writer *countingWr) AvailableBuffer() []byte { return writer.inner.AvailableBuffer() }
+
+// readTuning — как читать источник: подсказка MAXDOP, низкий приоритет bcp, ограничитель
+// байт/с и счетчик прочитанного (замер плана).
+type readTuning struct {
+	maxDop      int // 0 — без подсказки
+	lowPriority bool
+	limiter     *rateLimiter
+	counter     func(count int)
+}
+
+// queryHint — OPTION (MAXDOP n) к запросу чтения: в общем с боем сервере параллельный план
+// одного SELECT не занимает все ядра.
+func (tuning readTuning) queryHint() string {
+	if tuning.maxDop > 0 {
+		return fmt.Sprintf(" option (maxdop %d)", tuning.maxDop)
+	}
+	return ""
+}
+
+// directTuning — настройки чтения для прямого пути (copy без -relay); задаются профилем и флагами.
+var directTuning readTuning
 
 func (source *driverSource) finish() error {
 	source.closed = true
@@ -691,12 +759,12 @@ func (source *driverSource) abort() {
 var bcpFallbackLogged sync.Map
 
 // openRowSource открывает чтение задачи: bcp, если выбран и все колонки ему знакомы, иначе драйвер.
-func openRowSource(ctx context.Context, db *sql.DB, task Task, yearOffset int, fx *fixes) (rowSource, error) {
+func openRowSource(ctx context.Context, db *sql.DB, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
 	table := task.T
 	if readerKind == "bcp" {
-		query, fields, unsupported := bcpPlan(task, yearOffset, fx)
+		query, fields, unsupported := bcpPlan(task, yearOffset, fx, tuning)
 		if unsupported == "" {
-			source, err := startBcp(ctx, query, fields, len(table.Cols))
+			source, err := startBcp(ctx, query, fields, len(table.Cols), tuning)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", table.Name, err)
 			}
@@ -707,7 +775,8 @@ func openRowSource(ctx context.Context, db *sql.DB, task Task, yearOffset int, f
 		}
 	}
 	exprs := make([]string, len(table.Cols))
-	source := &driverSource{table: table, dests: make([]any, len(table.Cols)), encoders: make([]func(w wr) error, len(table.Cols))}
+	source := &driverSource{table: table, dests: make([]any, len(table.Cols)), encoders: make([]func(w wr) error, len(table.Cols)),
+		ctx: ctx, tuning: tuning}
 	for index, column := range table.Cols {
 		binColumn, err := makeBinCol(column, yearOffset, fx)
 		if err != nil {
@@ -719,6 +788,7 @@ func openRowSource(ctx context.Context, db *sql.DB, task Task, yearOffset int, f
 	if task.Where != "" {
 		query += " where " + task.Where
 	}
+	query += tuning.queryHint()
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("%s: чтение: %w", table.Name, err)
