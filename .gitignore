@@ -3,3 +3,5 @@ bin/
 *.secrets.json
 state.json
 *.prof
+
+/onec-mssql2pg
