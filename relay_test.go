@@ -74,11 +74,21 @@ func startTestServer(t *testing.T, server *relayServer, listener net.Listener) {
 
 func newTestPair(t *testing.T, rows, failAt int, compress string) (*relayServer, *relayClient) {
 	t.Helper()
+	return newConfiguredTestPair(t, rows, failAt, compress, nil)
+}
+
+// newConfiguredTestPair — как newTestPair, но configure меняет читателя ДО запуска serve: поля relayServer
+// читаются горутинами соединений без блокировок, и правка после старта — гонка (go test -race).
+func newConfiguredTestPair(t *testing.T, rows, failAt int, compress string, configure func(*relayServer)) (*relayServer, *relayClient) {
+	t.Helper()
 	token := []byte("test-token-0123456789")
 	server := &relayServer{token: token, openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
 		fx.nulChars = 3
 		return &fakeSource{total: rows, failAt: failAt}, nil
 	}}
+	if configure != nil {
+		configure(server)
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -171,12 +181,11 @@ func TestRelayFakeServerRejected(t *testing.T) {
 }
 
 func TestRelayAllowList(t *testing.T) {
-	server, client := newTestPair(t, 10, 0, "fastest")
 	allowed, err := parseAllowed("10.0.0.0/8, 192.168.1.5")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.allowed = allowed
+	server, client := newConfiguredTestPair(t, 10, 0, "fastest", func(server *relayServer) { server.allowed = allowed })
 	if _, _, _, err := collect(client); err == nil {
 		t.Fatal("адрес не из списка пропущен")
 	}
@@ -273,11 +282,10 @@ func TestRelayTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, client := newTestPair(t, 1000, 0, "fastest")
-	server.tlsConfig = tlsConfig
 	savedTimeout := relayHandshakeTO
-	relayHandshakeTO = 2 * time.Second
-	defer func() { relayHandshakeTO = savedTimeout }()
+	relayHandshakeTO = 2 * time.Second                    // до запуска читателя: его соединения читают переменную без блокировок
+	t.Cleanup(func() { relayHandshakeTO = savedTimeout }) // очистки идут в обратном порядке: сначала остановится читатель
+	_, client := newConfiguredTestPair(t, 1000, 0, "fastest", func(server *relayServer) { server.tlsConfig = tlsConfig })
 	// Без TLS у заливки — ошибка, а не данные.
 	if _, _, _, err := collect(client); err == nil {
 		t.Fatal("заливка без TLS получила данные у читателя с TLS")
@@ -418,19 +426,24 @@ func TestRelayRateLimitAndTuning(t *testing.T) {
 	expected := expectedRows(rowCount)
 	for _, side := range []string{"client", "server"} {
 		t.Run(side, func(t *testing.T) {
-			server, client := newTestPair(t, rowCount, 0, "none")
-			var gotTuning readTuning
-			plainOpen := server.openSource
-			server.openSource = func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
-				gotTuning = tuning
-				return plainOpen(ctx, task, yearOffset, fx, tuning)
-			}
 			limit := float64(len(expected)) / 0.6 // весь поток — около 0,6 с
+			tuningSeen := make(chan readTuning, 1)
+			_, client := newConfiguredTestPair(t, rowCount, 0, "none", func(server *relayServer) {
+				plainOpen := server.openSource
+				server.openSource = func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
+					select {
+					case tuningSeen <- tuning:
+					default:
+					}
+					return plainOpen(ctx, task, yearOffset, fx, tuning)
+				}
+				if side == "server" {
+					server.limiter = newRateLimiter(limit)
+				}
+			})
 			client.tuning = readTuning{maxDop: 1, lowPriority: true}
 			if side == "client" {
 				client.tuning.limiter = newRateLimiter(limit)
-			} else {
-				server.limiter = newRateLimiter(limit)
 			}
 			started := time.Now()
 			received, _, _, err := collect(client)
@@ -440,6 +453,12 @@ func TestRelayRateLimitAndTuning(t *testing.T) {
 			}
 			if elapsed < 400*time.Millisecond {
 				t.Fatalf("%d байт при пределе %.0f байт/с пришли за %s — предел не держится", len(expected), limit, elapsed)
+			}
+			var gotTuning readTuning
+			select {
+			case gotTuning = <-tuningSeen:
+			default:
+				t.Fatal("читатель не открыл источник")
 			}
 			if gotTuning.maxDop != 1 || !gotTuning.lowPriority {
 				t.Fatalf("до читателя дошло %+v", gotTuning)
