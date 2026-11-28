@@ -317,6 +317,9 @@ func main() {
 	for _, p := range problems {
 		log.Print("структура: ", p)
 	}
+	if err := applyLOBSizes(ctx, db, all); err != nil {
+		log.Printf("объем LOB (sys.allocation_units) не прочитан (%v) — LOB-таблицы по типам колонок", err)
+	}
 	var tables []*Table
 	var total int64
 	for _, t := range all {

@@ -31,6 +31,8 @@ type Table struct {
 	SizeMB    int64    // объем таблицы в MS SQL вместе с LOB
 	Keys      []KeyCol // колонки кластерного индекса в MS SQL по порядку
 	DataTable bool     // таблица данных 1С (имя с "_"), к ее датам применяется сдвиг лет
+	LOBMB     int64    // реальный объем больших объектов вне строки: LOB_DATA + ROW_OVERFLOW_DATA, МБ
+	LOBKnown  bool     // LOBMB прочитан (иначе LOB определяется по типам колонок)
 }
 
 type pgCol struct{ table, name, typ string }
@@ -210,4 +212,39 @@ func buildTables(pg map[string][]pgCol, ms map[string][]msCol, counts map[string
 	}
 	sort.Strings(problems)
 	return tables, problems
+}
+
+// applyLOBSizes — реальный объем LOB каждой таблицы по sys.allocation_units (LOB_DATA и ROW_OVERFLOW_DATA).
+// Короткие значения nvarchar(max)/varbinary(max) SQL Server хранит в строке (IN_ROW_DATA), поэтому шапка документа
+// с коротким комментарием LOB-таблицей не считается. Не прочиталось — LOB определяется по типам колонок.
+func applyLOBSizes(ctx context.Context, db *sql.DB, tables []*Table) error {
+	rows, err := db.QueryContext(ctx, `
+		select t.name, sum(case when a.type in (2, 3) then a.total_pages else 0 end) * 8 / 1024
+		from sys.tables t
+		join sys.partitions p on p.object_id = t.object_id and p.index_id in (0, 1)
+		join sys.allocation_units a on a.container_id = p.partition_id
+		where t.schema_id = schema_id('dbo') and t.is_ms_shipped = 0
+		group by t.name`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	lobSizes := map[string]int64{}
+	for rows.Next() {
+		var name string
+		var megabytes int64
+		if err := rows.Scan(&name, &megabytes); err != nil {
+			return err
+		}
+		lobSizes[strings.ToLower(name)] = megabytes
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, table := range tables {
+		if megabytes, ok := lobSizes[strings.ToLower(table.MsName)]; ok {
+			table.LOBMB, table.LOBKnown = megabytes, true
+		}
+	}
+	return nil
 }

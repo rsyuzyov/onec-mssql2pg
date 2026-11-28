@@ -371,3 +371,72 @@ func TestComputePlanLOB(t *testing.T) {
 		t.Fatalf("gentle с -link 1 Гбит/с: предел %.1f МБ/с, ожидалось 40 %% = 50 МБ/с", withLink.NetLimitBytesPerSecond/megabyte)
 	}
 }
+
+// Шум замера: одна неудача посреди лесенки не останавливает рост; две подряд или неудача на последней ступени — да.
+func TestSaturationNoise(t *testing.T) {
+	rates := func(values ...float64) []probeStep {
+		var steps []probeStep
+		for index, value := range values {
+			steps = append(steps, probeStep{Threads: 1 << index, RowsPerSecond: value})
+		}
+		return steps
+	}
+	cases := []struct {
+		name      string
+		steps     []probeStep
+		threads   int
+		saturated bool
+	}{
+		{"стенд 28.11, max: провал на 2 потоках, дальше рост", rates(168, 132, 210, 416), 8, false},
+		{"две неудачи подряд — полка, хотя 8 потоков снова выросли", rates(100, 105, 108, 300), 1, true},
+		{"неудача на последней ступени — полка", rates(100, 190, 360, 380), 4, true},
+		{"рост на каждой ступени", rates(100, 190, 360, 700), 8, false},
+		{"одна ступень", rates(100), 1, false},
+	}
+	for _, testCase := range cases {
+		threads, _, saturated := saturationOf(testCase.steps)
+		if threads != testCase.threads || saturated != testCase.saturated {
+			t.Errorf("%s: потоков %d, полка %v; ожидалось %d, %v", testCase.name, threads, saturated, testCase.threads, testCase.saturated)
+		}
+	}
+	// gentle (1 и 2 потока): провал на 2 подтвержден повтором — полка на 1; повтор показал рост — полки нет.
+	confirmed := []probeStep{{Threads: 1, RowsPerSecond: 140}, {Threads: 2, RowsPerSecond: 133, Repeated: true, FirstRowsPerSecond: 133, RetryRowsPerSecond: 120}}
+	if threads, _, saturated := saturationOf(confirmed); threads != 1 || !saturated {
+		t.Errorf("подтвержденный провал: %d %v", threads, saturated)
+	}
+	recovered := []probeStep{{Threads: 1, RowsPerSecond: 140}, {Threads: 2, RowsPerSecond: 250, Repeated: true, FirstRowsPerSecond: 133, RetryRowsPerSecond: 250}}
+	if threads, _, saturated := saturationOf(recovered); threads != 2 || saturated {
+		t.Errorf("повтор показал рост: %d %v", threads, saturated)
+	}
+}
+
+// LOB — по реальному объему вне строки (sys.allocation_units), а не по типу: шапка с коротким nvarchar(max) — не LOB.
+func TestLOBByAllocation(t *testing.T) {
+	key := []KeyCol{{Name: "_IDRRef", Type: "binary(16)"}}
+	maxComment := []Col{{Name: "_fld204", MsType: "nvarchar", MsLen: -1}}
+	documentHeader := &Table{Name: "_document200", SizeMB: 1_400, Keys: key, Cols: maxComment, LOBMB: 0, LOBKnown: true}
+	emptyRegister := &Table{Name: "_inforg2000", SizeMB: 0, Keys: key, Cols: maxComment, LOBMB: 0, LOBKnown: true}
+	fileReference := &Table{Name: "_reference500", SizeMB: 36_000, Keys: key, Cols: []Col{{Name: "_fld501", MsType: "image", MsLen: 16}}, LOBMB: 33_000, LOBKnown: true}
+	smallOverflow := &Table{Name: "_document300", SizeMB: 5_000, Keys: key, Cols: maxComment, LOBMB: 200, LOBKnown: true} // 4 % — не LOB-таблица
+	unknownVolume := &Table{Name: "_inforg10", SizeMB: 900, Keys: key, Cols: maxComment}                                  // объем не прочитан — по типу
+	for _, testCase := range []struct {
+		table *Table
+		lob   bool
+		lobMB int64
+	}{{documentHeader, false, 0}, {emptyRegister, false, 0}, {fileReference, true, 33_000}, {smallOverflow, false, 200}, {unknownVolume, true, 900}} {
+		if got := tableHasLOB(testCase.table); got != testCase.lob {
+			t.Errorf("%s: LOB-таблица %v, ожидалось %v", testCase.table.Name, got, testCase.lob)
+		}
+		if got := tableLOBMB(testCase.table); got != testCase.lobMB {
+			t.Errorf("%s: объем LOB %d МБ, ожидалось %d", testCase.table.Name, got, testCase.lobMB)
+		}
+	}
+	info := collectTablesInfo([]*Table{documentHeader, emptyRegister, fileReference, smallOverflow})
+	if info.LOBTables != 1 || info.LOBSizeMB != 33_200 {
+		t.Fatalf("опись: LOB-таблиц %d, объем LOB %d МБ; ожидалось 1 и 33200", info.LOBTables, info.LOBSizeMB)
+	}
+	// Замер — по крупнейшей не-LOB таблице: шапка с коротким nvarchar(max) годится.
+	if probeTable := largestTable([]*Table{fileReference, documentHeader}); probeTable != documentHeader {
+		t.Fatalf("замер по %s, ожидалась _document200", probeTable.Name)
+	}
+}

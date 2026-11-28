@@ -187,8 +187,8 @@ func collectTablesInfo(tables []*Table) tablesInfo {
 		info.SizeMB += table.SizeMB
 		if tableHasLOB(table) {
 			info.LOBTables++
-			info.LOBSizeMB += table.SizeMB
 		}
+		info.LOBSizeMB += tableLOBMB(table)
 		if index < 10 {
 			info.Largest = append(info.Largest, tableBrief{Name: table.Name, Rows: table.Rows, SizeMB: table.SizeMB})
 		}
@@ -341,9 +341,24 @@ func runProbe(ctx context.Context, db *sql.DB, table *Table, config probeConfig)
 		if stepIndex == 0 {
 			sample = stepSample
 		}
-		result.Steps = append(result.Steps, step)
 		log.Printf("замер: %d потоков — %s строк/с, COPY %s, сеть %s, ЦП утилиты %.2f ядра, ЦП SQL %.2f ядра",
 			threads, formatCount(step.RowsPerSecond), formatRate(step.RawBytesPerSecond), formatRate(step.WireBytesPerSecond), step.UtilityCores, step.SourceSQLCores)
+		// Ступень дала меньше предыдущей — это может быть шум (холодные части, чужая нагрузка): повторяем один раз
+		// на новых частях и берем лучшую из двух попыток. Подтвержденный провал saturationOf считает за две неудачи.
+		if previousCount := len(result.Steps); previousCount > 0 && step.RowsPerSecond < result.Steps[previousCount-1].RowsPerSecond && ctx.Err() == nil {
+			retryStep, _, retryErr := probeOneStep(ctx, db, tasks, &nextPart, threads, config, false)
+			if retryErr == nil {
+				log.Printf("замер: %d потоков повторно (первая попытка ниже предыдущей ступени) — %s строк/с, COPY %s",
+					threads, formatCount(retryStep.RowsPerSecond), formatRate(retryStep.RawBytesPerSecond))
+				firstRows := step.RowsPerSecond
+				if retryStep.RowsPerSecond > step.RowsPerSecond {
+					retryStep.SourceBusyBefore = busyBefore
+					step = retryStep
+				}
+				step.Repeated, step.FirstRowsPerSecond, step.RetryRowsPerSecond = true, firstRows, retryStep.RowsPerSecond
+			}
+		}
+		result.Steps = append(result.Steps, step)
 	}
 	if relay != nil {
 		raw, wire := relay.counters.rawBytes.Load(), relay.counters.wireBytes.Load()
@@ -494,10 +509,26 @@ func probeReadTask(ctx context.Context, db *sql.DB, task Task, yearOffset int, t
 	return source.finish()
 }
 
-// tableHasLOB — в таблице есть колонка большого объекта: (n)varchar(max), varbinary(max), image, (n)text, xml.
-// Такие таблицы читаются с другой скоростью (LOB-страницы вне строки, у холодной таблицы — случайное чтение
-// диска), поэтому канал по ним не определяется.
+// LOB-таблица — та, у которой большие объекты вне строки занимают заметную долю: не меньше lobTableMinMB и не
+// меньше lobTableShare ее объема (LOB_DATA + ROW_OVERFLOW_DATA по sys.allocation_units). Шапка документа
+// с коротким nvarchar(max) хранит его в строке — LOB-таблицей она не считается.
+const (
+	lobTableMinMB = 64
+	lobTableShare = 0.10
+)
+
+// tableHasLOB — таблица читается как LOB-таблица (LOB-страницы вне строки, у холодной таблицы — случайное чтение
+// диска), поэтому канал по ней не определяется. Объем LOB неизвестен — по типам колонок: (n)varchar(max),
+// varbinary(max), image, (n)text, xml.
 func tableHasLOB(table *Table) bool {
+	if table.LOBKnown {
+		return table.LOBMB >= lobTableMinMB && float64(table.LOBMB) >= lobTableShare*float64(table.SizeMB)
+	}
+	return hasLOBColumns(table)
+}
+
+// hasLOBColumns — есть колонка типа большого объекта.
+func hasLOBColumns(table *Table) bool {
 	for _, column := range table.Cols {
 		switch column.MsType {
 		case "image", "text", "ntext", "xml":
@@ -509,6 +540,18 @@ func tableHasLOB(table *Table) bool {
 		}
 	}
 	return false
+}
+
+// tableLOBMB — объем LOB таблицы для оценки времени: реальный (LOB_DATA + ROW_OVERFLOW_DATA), а если он неизвестен —
+// весь объем таблицы с LOB-колонками.
+func tableLOBMB(table *Table) int64 {
+	if table.LOBKnown {
+		return table.LOBMB
+	}
+	if hasLOBColumns(table) {
+		return table.SizeMB
+	}
+	return 0
 }
 
 // largestTable — таблица для замера: самая большая по объему, с ключом (чтобы резалась на части) и без LOB.

@@ -110,6 +110,9 @@ type probeStep struct {
 	SourceSQLCores     float64      `json:"sourceSqlCores"`      // ЦП SQL Server за ступень, ядер; -1 — неизвестно
 	SourceBusyBefore   float64      `json:"sourceBusyBefore"`    // ЦП VM источника перед ступенью, %; -1 — неизвестно
 	PerReader          []readerRate `json:"perReader,omitempty"` // несколько читателей: поток каждого
+	Repeated           bool         `json:"repeated,omitempty"`  // первая попытка дала меньше предыдущей ступени — ступень повторена, взята лучшая
+	FirstRowsPerSecond float64      `json:"firstRowsPerSecond,omitempty"`
+	RetryRowsPerSecond float64      `json:"retryRowsPerSecond,omitempty"`
 }
 
 // readerRate — поток одного читателя за ступень замера.
@@ -293,26 +296,39 @@ func parseShare(flagName, text string) (float64, error) {
 // ---------- расчет ----------
 
 // saturationOf — где кончился рост: число потоков последней ступени с заметным ростом.
+// Ступень без роста больше чем на 15 % к лучшей из предыдущих — неудача. Одна неудача посреди лесенки — не конец
+// роста: если следующая ступень снова растет, неудача считается шумом (стенд 28.11: 1 поток 168 МБ/с, 2 — 132,
+// 4 — 210, 8 — 416; прежнее правило «первая же неудача» давало -workers 1 всем профилям). Рост кончился, если после
+// последней ступени с ростом идут две неудачи подряд — или неудача на последней ступени лесенки: дальше мерить
+// нечего. Ступень, давшая меньше предыдущей, замер повторяет (Repeated) и берет лучшую попытку, поэтому
+// неудача-провал на последней ступени подтверждена двумя замерами.
 func saturationOf(steps []probeStep) (threads int, plateau probeStep, saturated bool) {
 	if len(steps) == 0 {
 		return 0, probeStep{}, false
 	}
 	ordered := append([]probeStep(nil), steps...)
 	sort.Slice(ordered, func(left, right int) bool { return ordered[left].Threads < ordered[right].Threads })
+	best := ordered[0] // последняя ступень с заметным ростом
+	failures := 0
 	plateau = ordered[0]
 	for index := 1; index < len(ordered); index++ {
-		previous, current := ordered[index-1], ordered[index]
-		if current.RowsPerSecond < previous.RowsPerSecond*growthThreshold {
-			if current.RowsPerSecond > previous.RowsPerSecond {
-				plateau = current
-			} else {
-				plateau = previous
-			}
-			return previous.Threads, plateau, true
+		current := ordered[index]
+		if current.RowsPerSecond >= best.RowsPerSecond*growthThreshold {
+			best, failures, plateau = current, 0, current
+			continue
 		}
-		plateau = current
+		failures++
+		if current.RowsPerSecond > plateau.RowsPerSecond {
+			plateau = current
+		}
+		if failures >= 2 {
+			return best.Threads, plateau, true
+		}
 	}
-	return ordered[len(ordered)-1].Threads, plateau, false
+	if failures > 0 {
+		return best.Threads, plateau, true
+	}
+	return best.Threads, plateau, false
 }
 
 // matchStandardLink — стандартный канал, в полку которого похоже уперся замер (0 — не похоже).
@@ -898,6 +914,12 @@ func printInputs(output io.Writer, inputs planInputs) {
 		}
 		fmt.Fprintf(output, "  %7d %12s %12.1f %12.1f %9.2f ядра %12s %12s\n", step.Threads, formatCount(step.RowsPerSecond),
 			step.RawBytesPerSecond/(1<<20), step.WireBytesPerSecond/(1<<20), step.UtilityCores, sqlText, busyText)
+	}
+	for _, step := range probe.Steps {
+		if step.Repeated {
+			fmt.Fprintf(output, "  %d потоков — повтор: первая попытка %s строк/с была ниже предыдущей ступени, повтор %s строк/с, взята лучшая\n",
+				step.Threads, formatCount(step.FirstRowsPerSecond), formatCount(step.RetryRowsPerSecond))
+		}
 	}
 	for _, step := range probe.Steps {
 		if len(step.PerReader) == 0 {
