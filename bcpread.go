@@ -390,6 +390,7 @@ func startBcp(ctx context.Context, query string, fields []bcpField, columnCount 
 	source.command.Stdout = &source.output
 	source.command.Stderr = &source.output
 	output.attach(source.command)
+	bindChildToParent(source.command)
 	if err := source.command.Start(); err != nil {
 		output.close()
 		os.Remove(formatFile.Name())
