@@ -84,8 +84,17 @@ func newTestPair(t *testing.T, rows, failAt int, compress string) (*relayServer,
 		t.Fatal(err)
 	}
 	startTestServer(t, server, listener)
-	client := &relayClient{address: listener.Addr().String(), token: token, compress: compress}
+	client := testClient(token, compress, listener.Addr().String())
 	return server, client
+}
+
+// testClient — клиент к читателям по адресам, без TLS.
+func testClient(token []byte, compress string, addresses ...string) *relayClient {
+	client := &relayClient{token: token, compress: compress}
+	for _, address := range addresses {
+		client.endpoints = append(client.endpoints, &relayEndpoint{address: address, weight: 1})
+	}
+	return client
 }
 
 func testTask() Task {
@@ -155,7 +164,7 @@ func TestRelayFakeServerRejected(t *testing.T) {
 	impostor := &relayServer{token: []byte("impostor-token-0123456"), openSource: server.openSource}
 	listener, _ := net.Listen("tcp", "127.0.0.1:0")
 	startTestServer(t, impostor, listener)
-	client.address = listener.Addr().String()
+	client.endpoints[0].address = listener.Addr().String()
 	if _, _, _, err := collect(client); err == nil {
 		t.Fatal("заливка приняла чужого читателя")
 	}
@@ -225,7 +234,7 @@ func TestRelayCutConnectionIsError(t *testing.T) {
 	for _, limit := range []int{10, 200, 100000, 600000} {
 		listener, _ := net.Listen("tcp", "127.0.0.1:0")
 		startTestServer(t, server, cutListener{Listener: listener, limit: limit})
-		client := &relayClient{address: listener.Addr().String(), token: token, compress: "none"}
+		client := testClient(token, "none", listener.Addr().String())
 		received, _, _, err := collect(client)
 		if err == nil {
 			t.Fatalf("обрыв после %d байт: ошибки нет, получено %d байт", limit, len(received))
@@ -275,7 +284,7 @@ func TestRelayTLS(t *testing.T) {
 	}
 	os.Setenv("RELAY_TOKEN", string(client.token))
 	defer os.Unsetenv("RELAY_TOKEN")
-	tlsClient, err := newRelayClient(client.address, "fastest", certFile, "relay.test")
+	tlsClient, err := newRelayClient(client.endpoints[0].address, "fastest", certFile, "relay.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +292,7 @@ func TestRelayTLS(t *testing.T) {
 	if err != nil || !bytes.Equal(received, expectedRows(1000)) {
 		t.Fatalf("TLS: %d байт, err %v", len(received), err)
 	}
-	wrongName, _ := newRelayClient(client.address, "fastest", certFile, "other.test")
+	wrongName, _ := newRelayClient(client.endpoints[0].address, "fastest", certFile, "other.test")
 	if _, _, _, err := collect(wrongName); err == nil {
 		t.Fatal("сертификат с чужим именем принят")
 	}

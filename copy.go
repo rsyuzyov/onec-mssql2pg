@@ -153,6 +153,7 @@ func splitRange(ctx context.Context, db *sql.DB, t *Table, prefix []string, ki, 
 
 type stats struct {
 	rows  atomic.Int64
+	bytes atomic.Int64 // двоичный COPY, ушедший в PG (для регулировки по ходу)
 	fx    fixes
 	fxMu  sync.Mutex
 	done  atomic.Int64
@@ -165,7 +166,21 @@ var copyBinary = true
 // binHeader: PGCOPY, 0x0a 0xff 0x0d 0x0a 0x00, flags int32, header extension length int32.
 var binHeader = []byte{'P', 'G', 'C', 'O', 'P', 'Y', 0x0a, 0xff, 0x0d, 0x0a, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}
 
-func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOffset int, st *stats) (int64, error) {
+// countingWriter считает байты, ушедшие в COPY.
+type countingWriter struct {
+	target  io.Writer
+	counter *atomic.Int64
+}
+
+func (writer countingWriter) Write(chunk []byte) (int, error) {
+	written, err := writer.target.Write(chunk)
+	writer.counter.Add(int64(written))
+	return written, err
+}
+
+// runTask — одна задача своим COPY. attempts — какие читатели -relay уже пробовали эту часть
+// (nil без -relay): обрыв посреди части отменяет COPY, и runCopy повторяет задачу у другого читателя.
+func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOffset int, st *stats, attempts *relayAttempts) (int64, error) {
 	t := tk.T
 	off := yearOffset // сдвиг лет есть и в служебных таблицах (config, configcas...)
 	var fx fixes
@@ -176,19 +191,25 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pr, pw := io.Pipe()
+	sink := countingWriter{target: pw, counter: &st.bytes}
 	var n int64
 	if relay != nil {
 		go func() {
-			bw := bufio.NewWriterSize(pw, 1<<20)
+			bw := bufio.NewWriterSize(sink, 1<<20)
 			bw.Write(binHeader)
-			trailer, err := relay.fetch(ctx, tk, off, func(block []byte, rows int64) error {
+			var deliveredRows int64
+			trailer, err := relay.fetchWith(ctx, tk, off, attempts, func(block []byte, rows int64) error {
 				st.rows.Add(rows)
+				deliveredRows += rows
 				_, writeErr := bw.Write(block)
 				blockPool.Put(block[:0])
 				return writeErr
 			})
 			n = trailer.Rows
 			fx.nulChars += trailer.NulChars
+			if err != nil {
+				st.rows.Add(-deliveredRows) // часть не записана; повтор посчитает строки заново
+			}
 			if err == nil {
 				bw.Write([]byte{0xff, 0xff})
 				err = bw.Flush()
@@ -205,7 +226,7 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 		}
 		defer source.abort()
 		go func() {
-			bw := bufio.NewWriterSize(pw, 1<<20)
+			bw := bufio.NewWriterSize(sink, 1<<20)
 			bw.Write(binHeader)
 			var err error
 			for {
@@ -258,7 +279,7 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 		}
 		defer rows.Close()
 		go func() {
-			bw := bufio.NewWriterSize(pw, 1<<20)
+			bw := bufio.NewWriterSize(sink, 1<<20)
 			var err error
 			for rows.Next() {
 				if err = rows.Scan(dests...); err != nil {
@@ -357,11 +378,13 @@ type copyOpts struct {
 	splitMB        int64
 	yearOffset     int
 	truncate       bool
-	unloggedSplit  bool   // разрезанные таблицы — UNLOGGED на время заливки (SET LOGGED после — перезапись в один поток)
-	phase          string // all | pre | load | post
-	perTable       int    // fanin: не больше читателей на одну таблицу
-	fanin          bool   // wal_level=minimal: много читателей — один COPY на таблицу, без WAL
-	shardK, shardN int    // заливка на нескольких хостах: этот экземпляр берет задачи с номером i%N == K
+	unloggedSplit  bool            // разрезанные таблицы — UNLOGGED на время заливки (SET LOGGED после — перезапись в один поток)
+	phase          string          // all | pre | load | post
+	perTable       int             // fanin: не больше читателей на одну таблицу
+	fanin          bool            // wal_level=minimal: много читателей — один COPY на таблицу, без WAL
+	shardK, shardN int             // заливка на нескольких хостах: этот экземпляр берет задачи с номером i%N == K
+	failStreak     int             // столько частей подряд с одной ошибкой — остановка заливки; 0 — без остановки
+	autotune       *autotuneConfig // регулировка потоков по ходу; nil — потоков ровно workers
 }
 
 func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table, o copyOpts) error {
@@ -501,6 +524,18 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 
 	st := &stats{total: int64(len(tasks))}
 	start := time.Now()
+	// runCtx снимает предохранитель: N частей подряд с одной ошибкой — дальше не перебираем.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	streak := &failureStreak{limit: o.failStreak}
+	maxWorkers := workers
+	if o.autotune != nil {
+		maxWorkers = max(workers, o.autotune.maxWorkers)
+	}
+	gate := newWorkerGate(workers)
+	if o.autotune != nil {
+		go runAutotune(runCtx, db, st, gate, *o.autotune, workers)
+	}
 	stop := make(chan struct{})
 	go func() {
 		tick := time.NewTicker(30 * time.Second)
@@ -521,34 +556,66 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 	var errs []string
 	if useFanin {
 		log.Printf("схема «много читателей — один COPY на таблицу»: без журнала и с FREEZE")
-		errs = runFanin(ctx, db, pg, tasks, workers, o.perTable, yearOffset, st)
+		errs = runFanin(runCtx, db, pg, tasks, faninOptions{gate: gate, workers: maxWorkers, perTable: o.perTable,
+			yearOffset: yearOffset, streak: streak, stopRun: cancelRun}, st)
 	} else {
 		ch := make(chan Task)
 		var wg sync.WaitGroup
 		var errMu sync.Mutex
-		for w := 0; w < workers; w++ {
+		for w := 0; w < maxWorkers; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for tk := range ch {
+				for {
+					// Потоки сверх предела регулировки ждут здесь — между частями, не посреди COPY.
+					if !gate.acquire(runCtx) {
+						return
+					}
+					tk, ok := <-ch
+					if !ok {
+						gate.release()
+						return
+					}
 					t0 := time.Now()
-					n, err := runTask(ctx, db, pg, tk, yearOffset, st)
+					var attempts *relayAttempts
+					if relay != nil {
+						attempts = newRelayAttempts()
+					}
+					n, err := runTask(runCtx, db, pg, tk, yearOffset, st, attempts)
+					for err != nil && runCtx.Err() == nil && retryablePart(err, attempts) {
+						log.Printf("повтор %s [%d/%d] у другого читателя: %v", tk.T.Name, tk.Part, tk.Parts, err)
+						n, err = runTask(runCtx, db, pg, tk, yearOffset, st, attempts)
+					}
 					st.done.Add(1)
+					gate.release()
 					if err != nil {
+						if streak.fired() && runCtx.Err() != nil {
+							continue // заливку уже остановил предохранитель: отмененные части не в счет
+						}
 						errMu.Lock()
 						errs = append(errs, err.Error())
 						errMu.Unlock()
 						log.Printf("ОШИБКА %s [%d/%d]: %v", tk.T.Name, tk.Part, tk.Parts, err)
+						if streak.observe(err, tk.T.Name, tk.T.MsName) {
+							log.Printf("предохранитель: %d частей подряд с одной ошибкой — заливка останавливается", o.failStreak)
+							cancelRun()
+						}
 						continue
 					}
+					streak.success()
 					if d := time.Since(t0); d > 10*time.Second || tk.Parts > 1 {
 						log.Printf("готово %s [%d/%d]: %d строк за %s", tk.T.Name, tk.Part, tk.Parts, n, d.Round(time.Second))
 					}
 				}
 			}()
 		}
+	feed:
 		for _, tk := range tasks {
-			ch <- tk
+			select {
+			case ch <- tk:
+			case <-runCtx.Done():
+				break feed
+			}
 		}
 		close(ch)
 		wg.Wait()
@@ -563,6 +630,9 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 	}
 	log.Printf("итого: задач %d, строк %d за %s; удалено символов U+0000: %d",
 		st.total, st.rows.Load(), time.Since(start).Round(time.Second), st.fx.nulChars)
+	if stopErr := streak.failure(); stopErr != nil {
+		return fmt.Errorf("%w (ошибок всего: %d; выполнено задач %d из %d)", stopErr, len(errs), st.done.Load(), st.total)
+	}
 	if len(errs) > 0 {
 		return fmt.Errorf("ошибок: %d, первая: %s", len(errs), errs[0])
 	}

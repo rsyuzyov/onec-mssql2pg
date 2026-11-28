@@ -358,7 +358,7 @@ func startBcp(ctx context.Context, query string, fields []bcpField, columnCount 
 	if bcpLogin == nil {
 		return nil, errors.New("-reader bcp: нет параметров входа")
 	}
-	formatFile, err := os.CreateTemp("", "onec-mssql2pg-*.fmt")
+	formatFile, err := os.CreateTemp(bcpTempDir, "onec-mssql2pg-*.fmt")
 	if err != nil {
 		return nil, err
 	}

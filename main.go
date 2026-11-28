@@ -41,7 +41,7 @@ func main() {
 	relayCert := flag.String("relay-cert", "", "serve: сертификат TLS читателя (PEM); вместе с -relay-key включает TLS")
 	relayKey := flag.String("relay-key", "", "serve: закрытый ключ TLS читателя (PEM)")
 	relayStreams := flag.Int("relay-streams", 32, "serve: не больше одновременно читаемых частей")
-	relayAddress := flag.String("relay", "", "copy: читать строки через читатель у источника (-mode serve) по адресу host:port, со сжатием")
+	relayAddress := flag.String("relay", "", "copy, plan: читать строки через читатель у источника (-mode serve) по адресу host:port, со сжатием; несколько читателей — через запятую (host1:port,host2:port), части раздаются наименее загруженному, вес — суффикс =N (host:port=2)")
 	compress := flag.String("compress", "fastest", "copy -relay: сжатие zstd — fastest | default | better | best | none")
 	relayCA := flag.String("relay-ca", "", "copy -relay: сертификат читателя или его УЦ (PEM) — включает TLS")
 	relayServerName := flag.String("relay-server-name", "", "copy -relay: имя в сертификате читателя (по умолчанию — хост из -relay)")
@@ -78,6 +78,11 @@ func main() {
 	planJSON := flag.String("plan-json", "", "plan: записать опись, замер и планы всех профилей в файл JSON (для copy -plan-file)")
 	planFilePath := flag.String("plan-file", "", "copy -profile: взять опись и замер из файла plan -plan-json, без нового замера")
 	probeSeconds := flag.Int("probe-seconds", 10, "plan, copy -profile: секунд на ступень пробного замера (0 — без замера)")
+	tempDir := flag.String("temp-dir", "", "copy, plan, serve: каталог для файлов формата bcp; пусто — TMP/TEMP (Windows) или TMPDIR (Linux); нет каталога — создается, не пишется — ошибка при старте")
+	failStreak := flag.Int("fail-streak", 20, "copy: столько частей подряд упали с одной ошибкой (без учета имени таблицы и номера части) — заливка останавливается; 0 — не останавливать")
+	autotune := flag.Bool("autotune", false, "copy: регулировать число потоков по ходу — раз в -autotune-interval по скорости и ЦП источника (предел — из -profile или -source-cpu-limit, без них — balanced); потоки добавляются и снимаются только между частями")
+	autotuneMax := flag.Int("autotune-max", 0, "copy -autotune: не больше стольких потоков; 0 — вдвое больше начального, не больше 64")
+	autotuneInterval := flag.Int("autotune-interval", 30, "copy -autotune: секунд между решениями")
 	lowPriority := flag.Bool("low-priority", false, "serve: читатель и его bcp с низким приоритетом (Windows BelowNormal, Linux nice 10)")
 	flag.Parse()
 	explicitFlags := map[string]bool{}
@@ -136,6 +141,9 @@ func main() {
 		if _, err := setupBcp(msDSN, *mode); err != nil {
 			log.Fatal(err)
 		}
+		if err := setupTempDir(*tempDir); err != nil {
+			log.Fatal(err)
+		}
 		db, err := sql.Open("sqlserver", msDSN)
 		if err != nil {
 			log.Fatal(err)
@@ -182,7 +190,14 @@ func main() {
 		}
 		relay = client
 		readerKind = "driver" // строки читает читатель у источника; здесь драйвер — только для каталога и границ частей
-		defer func() { log.Printf("канал: %s", relay.counters.summary()) }()
+		if len(client.endpoints) > 1 {
+			log.Printf("читателей у источника: %d (%s)", len(client.endpoints), client.addresses())
+		}
+		defer func() {
+			for _, line := range relay.summaryLines() {
+				log.Printf("канал: %s", line)
+			}
+		}()
 	}
 	needMs := *mode == "copy" || *mode == "plan" || *mode == "splits" || *mode == "verify-counts" || *mode == "verify-binarydata" || *mode == "delta" || *mode == "cdc-enable" || *mode == "cdc-disable"
 	if pgDSN == "" || (needMs && msDSN == "") || (*mode == "verify-pg" && refDSN == "") {
@@ -192,13 +207,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := setupTempDir(*tempDir); err != nil {
+		log.Fatal(err)
+	}
 	usePlan := *mode == "plan" || (*mode == "copy" && *profileName != "")
 	pgCfg, err := pgxpool.ParseConfig(pgDSN)
 	if err != nil {
 		log.Fatal(err)
 	}
 	pgCfg.MaxConns = int32(*workers + 2)
-	if usePlan {
+	if usePlan || *autotune {
 		pgCfg.MaxConns = int32(max(*workers, 64) + 2) // потоков по плану пока не знаем; соединения открываются по нужде
 	}
 	pg, err := pgxpool.NewWithConfig(ctx, pgCfg)
@@ -278,7 +296,7 @@ func main() {
 		log.Fatal(err)
 	}
 	db.SetMaxOpenConns(*workers + 2)
-	if usePlan {
+	if usePlan || *autotune {
 		db.SetMaxOpenConns(max(*workers, 64) + 2)
 	}
 	defer db.Close()
@@ -438,9 +456,29 @@ func main() {
 			}
 			log.Printf("предел сети: %s", formatRate(limit))
 		}
+		var autotuneSettings *autotuneConfig
+		if *autotune {
+			spec := profiles["balanced"]
+			if *profileName != "" {
+				spec = profiles[*profileName]
+			}
+			ceiling := *autotuneMax
+			if ceiling <= 0 {
+				ceiling = min(max(*workers*2, *workers+2), 64)
+			}
+			idleBefore := -1.0
+			if idle, _, err := sourceLoad(ctx, db, 3); err == nil {
+				idleBefore = idle
+			} else {
+				log.Printf("регулировка: загрузка источника до заливки не прочитана (%v) — считаю свободной половину", err)
+			}
+			autotuneSettings = &autotuneConfig{minWorkers: 1, maxWorkers: max(ceiling, *workers), interval: time.Duration(max(*autotuneInterval, 5)) * time.Second,
+				busyLimit: autotuneBusyLimit(spec, overrides.SourceCPUShare, overrides.SourceCPUSet, idleBefore), growth: 1.05, holdIntervals: 4}
+			db.SetMaxOpenConns(autotuneSettings.maxWorkers + 2)
+		}
 		if err := runCopy(ctx, db, pg, tables, copyOpts{workers: *workers, splitRows: *splitRows, splitMB: *splitMB,
 			yearOffset: *yearOffset, truncate: *truncate, unloggedSplit: *unloggedSplit, phase: *phase, fanin: *fanin, perTable: *perTable,
-			shardK: shardK, shardN: shardN}); err != nil {
+			shardK: shardK, shardN: shardN, failStreak: *failStreak, autotune: autotuneSettings}); err != nil {
 			log.Fatal(err)
 		}
 	case "cdc-enable":
@@ -529,6 +567,21 @@ func setupBcp(msDSN, mode string) (note string, err error) {
 		log.Print(choice.note)
 	}
 	return choice.note, nil
+}
+
+// setupTempDir — для чтения через bcp: временный каталог есть (или создан) и пишется. Драйверу
+// и читателю за -relay каталог не нужен — их не проверяем, чтобы не ломать прежние запуски.
+func setupTempDir(requested string) error {
+	if readerKind != "bcp" {
+		return nil
+	}
+	directory, err := prepareTempDir(requested)
+	if err != nil {
+		return err
+	}
+	bcpTempDir = directory
+	log.Printf("временный каталог для bcp: %s", directory)
+	return nil
 }
 
 // readerChoice — итог выбора способа чтения.

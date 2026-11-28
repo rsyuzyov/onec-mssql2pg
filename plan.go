@@ -99,14 +99,22 @@ type tablesInfo struct {
 }
 
 type probeStep struct {
-	Threads            int     `json:"threads"`
-	Seconds            float64 `json:"seconds"`
-	RowsPerSecond      float64 `json:"rowsPerSecond"`
-	RawBytesPerSecond  float64 `json:"rawBytesPerSecond"`  // двоичный COPY
-	WireBytesPerSecond float64 `json:"wireBytesPerSecond"` // по сети: поток bcp, COPY драйвера или сжатый канал
-	UtilityCores       float64 `json:"utilityCores"`       // ЦП утилиты с дочерними bcp, ядер
-	SourceSQLCores     float64 `json:"sourceSqlCores"`     // ЦП SQL Server за ступень, ядер; -1 — неизвестно
-	SourceBusyBefore   float64 `json:"sourceBusyBefore"`   // ЦП VM источника перед ступенью, %; -1 — неизвестно
+	Threads            int          `json:"threads"`
+	Seconds            float64      `json:"seconds"`
+	RowsPerSecond      float64      `json:"rowsPerSecond"`
+	RawBytesPerSecond  float64      `json:"rawBytesPerSecond"`   // двоичный COPY
+	WireBytesPerSecond float64      `json:"wireBytesPerSecond"`  // по сети: поток bcp, COPY драйвера или сжатый канал
+	UtilityCores       float64      `json:"utilityCores"`        // ЦП утилиты с дочерними bcp, ядер
+	SourceSQLCores     float64      `json:"sourceSqlCores"`      // ЦП SQL Server за ступень, ядер; -1 — неизвестно
+	SourceBusyBefore   float64      `json:"sourceBusyBefore"`    // ЦП VM источника перед ступенью, %; -1 — неизвестно
+	PerReader          []readerRate `json:"perReader,omitempty"` // несколько читателей: поток каждого
+}
+
+// readerRate — поток одного читателя за ступень замера.
+type readerRate struct {
+	Address            string  `json:"address"`
+	RawBytesPerSecond  float64 `json:"rawBytesPerSecond"`
+	WireBytesPerSecond float64 `json:"wireBytesPerSecond"`
 }
 
 type probeResult struct {
@@ -120,18 +128,20 @@ type probeResult struct {
 }
 
 type planInputs struct {
-	CreatedAt          time.Time   `json:"createdAt"`
-	ProbeProfile       string      `json:"probeProfile"`
-	Source             sourceInfo  `json:"source"`
-	Utility            hostInfo    `json:"utility"`
-	PG                 pgInfo      `json:"pg"`
-	Tables             tablesInfo  `json:"tables"`
-	Reader             string      `json:"reader"` // bcp | driver
-	ReaderNote         string      `json:"readerNote,omitempty"`
-	RelayAddress       string      `json:"relayAddress,omitempty"`
-	RelayError         string      `json:"relayError,omitempty"`
-	LinkBytesPerSecond float64     `json:"linkBytesPerSecond"` // -link; 0 — не задан
-	Probe              probeResult `json:"probe"`
+	CreatedAt          time.Time         `json:"createdAt"`
+	ProbeProfile       string            `json:"probeProfile"`
+	Source             sourceInfo        `json:"source"`
+	Utility            hostInfo          `json:"utility"`
+	PG                 pgInfo            `json:"pg"`
+	Tables             tablesInfo        `json:"tables"`
+	Reader             string            `json:"reader"` // bcp | driver
+	ReaderNote         string            `json:"readerNote,omitempty"`
+	RelayAddress       string            `json:"relayAddress,omitempty"`
+	RelayError         string            `json:"relayError,omitempty"` // все читатели недоступны
+	RelayReaders       int               `json:"relayReaders,omitempty"`
+	RelayProblems      map[string]string `json:"relayProblems,omitempty"` // недоступна часть читателей: адрес — ошибка
+	LinkBytesPerSecond float64           `json:"linkBytesPerSecond"`      // -link; 0 — не задан
+	Probe              probeResult       `json:"probe"`
 }
 
 // planOverrides — явные флаги: важнее профиля.
@@ -485,7 +495,11 @@ func computePlan(inputs planInputs, spec profileSpec, overrides planOverrides, r
 		if !measured {
 			perThread, perNote = defaultSQLCoresPerThread, "оценка"
 		}
-		if relayEnabled {
+		switch {
+		case relayEnabled && inputs.RelayReaders > 1:
+			// Несколько читателей — помощники рядом с источником, а не на нем: их ЦП не в счет источника.
+			perNote += "; читатели-помощники вне источника — их ЦП не в счет (читатель на самом источнике — задай -source-cpu-limit с запасом)"
+		case relayEnabled:
 			perThread += relayReaderCoresPerStream
 			perNote += " + читатель у источника ≈1 ядро"
 		}
@@ -662,6 +676,23 @@ func computePlan(inputs planInputs, spec profileSpec, overrides planOverrides, r
 	if inputs.RelayError != "" {
 		warn("читатель -relay недоступен: %s", inputs.RelayError)
 	}
+	for _, address := range sortedKeys(inputs.RelayProblems) {
+		warn("читатель %s недоступен (части возьмут остальные): %s", address, inputs.RelayProblems[address])
+	}
+	if inputs.RelayReaders > 1 {
+		if perReader := lastPerReader(steps); len(perReader) > 0 {
+			var texts []string
+			var total float64
+			for _, rate := range perReader {
+				texts = append(texts, fmt.Sprintf("%s %.1f МБ/с", rate.Address, rate.WireBytesPerSecond/(1<<20)))
+				total += rate.WireBytesPerSecond
+			}
+			addLine("читатели", strconv.Itoa(inputs.RelayReaders), fmt.Sprintf("по сети на последней ступени: %s; всего %s — части раздаются наименее загруженному",
+				strings.Join(texts, ", "), fmt.Sprintf("%.1f МБ/с", total/(1<<20))))
+		} else {
+			addLine("читатели", strconv.Itoa(inputs.RelayReaders), "части раздаются наименее загруженному")
+		}
+	}
 	if inputs.PG.MaxConnections > 0 && workers+2 > inputs.PG.MaxConnections-inputs.PG.UsedConnections {
 		warn("max_connections %d: свободных соединений меньше, чем потоков", inputs.PG.MaxConnections)
 	}
@@ -679,6 +710,25 @@ func computePlan(inputs planInputs, spec profileSpec, overrides planOverrides, r
 		warn("упор в ЦП хоста утилиты и PG: читатель у источника (-relay) перенес бы чтение на хост MS SQL")
 	}
 	return result
+}
+
+// lastPerReader — поток каждого читателя на последней ступени замера, где он есть.
+func lastPerReader(steps []probeStep) []readerRate {
+	for index := len(steps) - 1; index >= 0; index-- {
+		if len(steps[index].PerReader) > 0 {
+			return steps[index].PerReader
+		}
+	}
+	return nil
+}
+
+func sortedKeys(values map[string]string) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // probeCompressedOf — замер шел через читатель со сжатием: малый поток в сети — не признак занятого канала.
@@ -781,10 +831,17 @@ func printInputs(output io.Writer, inputs planInputs) {
 	}
 	fmt.Fprintf(output, "  чтение: %s", readerText)
 	if inputs.RelayAddress != "" {
-		if inputs.RelayError == "" {
-			fmt.Fprintf(output, "; читатель %s доступен", inputs.RelayAddress)
-		} else {
-			fmt.Fprintf(output, "; читатель %s НЕДОСТУПЕН: %s", inputs.RelayAddress, inputs.RelayError)
+		noun := "читатель"
+		if inputs.RelayReaders > 1 {
+			noun = "читатели"
+		}
+		switch {
+		case inputs.RelayError != "":
+			fmt.Fprintf(output, "; %s %s НЕДОСТУПЕН: %s", noun, inputs.RelayAddress, inputs.RelayError)
+		case len(inputs.RelayProblems) > 0:
+			fmt.Fprintf(output, "; %s %s, недоступны: %s", noun, inputs.RelayAddress, strings.Join(sortedKeys(inputs.RelayProblems), ", "))
+		default:
+			fmt.Fprintf(output, "; %s %s доступен", noun, inputs.RelayAddress)
 		}
 	}
 	fmt.Fprintln(output)
@@ -812,6 +869,18 @@ func printInputs(output io.Writer, inputs planInputs) {
 		}
 		fmt.Fprintf(output, "  %7d %12s %12.1f %12.1f %9.2f ядра %12s %12s\n", step.Threads, formatCount(step.RowsPerSecond),
 			step.RawBytesPerSecond/(1<<20), step.WireBytesPerSecond/(1<<20), step.UtilityCores, sqlText, busyText)
+	}
+	for _, step := range probe.Steps {
+		if len(step.PerReader) == 0 {
+			continue
+		}
+		var texts []string
+		var total float64
+		for _, rate := range step.PerReader {
+			texts = append(texts, fmt.Sprintf("%s %.1f МБ/с (COPY %.1f)", rate.Address, rate.WireBytesPerSecond/(1<<20), rate.RawBytesPerSecond/(1<<20)))
+			total += rate.WireBytesPerSecond
+		}
+		fmt.Fprintf(output, "  %d потоков по читателям: %s; всего по сети %.1f МБ/с\n", step.Threads, strings.Join(texts, ", "), total/(1<<20))
 	}
 	if probe.ThroughRelay {
 		fmt.Fprintln(output, "  * поток — сжатый канал читателя (по сети)")

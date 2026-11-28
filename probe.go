@@ -171,12 +171,26 @@ func collectInventory(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables 
 	inputs.PG = pgData
 	inputs.Tables = collectTablesInfo(tables)
 	if relay != nil {
-		inputs.RelayAddress = relay.address
+		inputs.RelayAddress = relay.addresses()
+		inputs.RelayReaders = len(relay.endpoints)
 		pingCtx, cancel := context.WithTimeout(ctx, relayHandshakeTO)
-		if err := relay.ping(pingCtx); err != nil {
-			inputs.RelayError = err.Error()
-		}
+		problems := relay.ping(pingCtx)
 		cancel()
+		if len(problems) == len(relay.endpoints) {
+			var texts []string
+			for _, endpoint := range relay.endpoints {
+				texts = append(texts, problems[endpoint.address])
+			}
+			inputs.RelayError = strings.Join(texts, "; ")
+		} else if len(problems) > 0 {
+			inputs.RelayProblems = problems
+			// Недоступные не берут частей замера, пока есть доступные.
+			for _, endpoint := range relay.endpoints {
+				if _, failed := problems[endpoint.address]; failed {
+					endpoint.downUntil.Store(time.Now().Add(time.Hour).UnixNano())
+				}
+			}
+		}
 	}
 	return inputs
 }
@@ -319,6 +333,17 @@ func probeOneStep(ctx context.Context, db *sql.DB, tasks []Task, nextPart *atomi
 		}
 		return wireBytes.Load()
 	}
+	// Несколько читателей: свой поток каждого — по счетчикам читателя.
+	readerSnapshot := func() (raw, wire []int64) {
+		if relay == nil || len(relay.endpoints) < 2 {
+			return nil, nil
+		}
+		for _, endpoint := range relay.endpoints {
+			raw = append(raw, endpoint.counters.rawBytes.Load())
+			wire = append(wire, endpoint.counters.wireBytes.Load())
+		}
+		return raw, wire
+	}
 	tuning := config.tuning
 	tuning.counter = func(count int) { wireBytes.Add(int64(count)) }
 	sqlBefore, sqlErr := sourceSQLCPUSeconds(ctx, db)
@@ -363,9 +388,11 @@ func probeOneStep(ctx context.Context, db *sql.DB, tasks []Task, nextPart *atomi
 	sleepContext(stepCtx, config.warmup)
 	windowStart := time.Now()
 	rowsStart, rawStart, wireStart := rowsRead.Load(), rawBytes.Load(), wireNow()
+	readerRawStart, readerWireStart := readerSnapshot()
 	sleepContext(stepCtx, config.stepDuration)
 	window := time.Since(windowStart).Seconds()
 	rowsEnd, rawEnd, wireEnd := rowsRead.Load(), rawBytes.Load(), wireNow()
+	readerRawEnd, readerWireEnd := readerSnapshot()
 	sqlAfter, sqlAfterErr := sourceSQLCPUSeconds(ctx, db)
 	sqlWindow := time.Since(started).Seconds()
 	cancel()
@@ -378,6 +405,11 @@ func probeOneStep(ctx context.Context, db *sql.DB, tasks []Task, nextPart *atomi
 	step.RowsPerSecond = float64(rowsEnd-rowsStart) / window
 	step.RawBytesPerSecond = float64(rawEnd-rawStart) / window
 	step.WireBytesPerSecond = float64(wireEnd-wireStart) / window
+	for index := range readerRawStart {
+		step.PerReader = append(step.PerReader, readerRate{Address: relay.endpoints[index].address,
+			RawBytesPerSecond:  float64(readerRawEnd[index]-readerRawStart[index]) / window,
+			WireBytesPerSecond: float64(readerWireEnd[index]-readerWireStart[index]) / window})
+	}
 	step.UtilityCores = (processCPUSeconds() - cpuBefore) / elapsed
 	if sqlErr == nil && sqlAfterErr == nil && sqlAfter >= sqlBefore {
 		step.SourceSQLCores = (sqlAfter - sqlBefore) / sqlWindow

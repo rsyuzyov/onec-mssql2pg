@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -34,6 +35,9 @@ type tableWriter struct {
 	done    chan error
 	started time.Time
 }
+
+// newTableWriter — запуск писателя таблицы (переменная — для тестов очереди без PostgreSQL).
+var newTableWriter = startTableWriter
 
 func startTableWriter(ctx context.Context, pg *pgxpool.Pool, t *Table, parts int) *tableWriter {
 	ctx, cancel := context.WithCancel(ctx)
@@ -101,9 +105,15 @@ func (tw *tableWriter) drain() {
 }
 
 // partDone — читатель части закончил; последний закрывает поток таблицы.
-func (tw *tableWriter) partDone() {
+func (tw *tableWriter) partDone() { tw.partsDone(1) }
+
+// partsDone — count частей больше не придут (дочитаны или сняты при перезапуске таблицы).
+func (tw *tableWriter) partsDone(count int) {
+	if count <= 0 {
+		return
+	}
 	tw.mu.Lock()
-	tw.pending--
+	tw.pending -= count
 	last := tw.pending == 0
 	tw.mu.Unlock()
 	if last {
@@ -116,14 +126,18 @@ var blockPool = sync.Pool{New: func() any { return make([]byte, 0, faninBlock+64
 
 func newBlock() []byte { return blockPool.Get().([]byte)[:0] }
 
-// readPart читает часть таблицы и отдает писателю блоки целых строк.
-func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, fx *fixes) (int64, error) {
+// readPart читает часть таблицы и отдает писателю блоки целых строк. attempts — какие читатели
+// -relay уже пробовали эту часть (nil без -relay).
+func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, fx *fixes, attempts *relayAttempts) (int64, error) {
 	t := tk.T
 	ctx := tw.ctx
 	if relay != nil {
 		// Блоки читатель у источника собирает так же — целыми строками; пересылаются как есть.
-		trailer, err := relay.fetch(ctx, tk, yearOffset, func(block []byte, rows int64) error {
+		var deliveredRows int64
+		trailer, err := relay.fetchWith(ctx, tk, yearOffset, attempts, func(block []byte, rows int64) error {
 			st.rows.Add(rows)
+			st.bytes.Add(int64(len(block)))
+			deliveredRows += rows
 			select {
 			case tw.blocks <- block:
 				return nil
@@ -134,6 +148,7 @@ func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, f
 		})
 		fx.nulChars += trailer.NulChars
 		if err != nil {
+			st.rows.Add(-deliveredRows) // строки откатятся с транзакцией таблицы
 			return trailer.Rows, fmt.Errorf("%s: %w", t.Name, err)
 		}
 		return trailer.Rows, nil
@@ -152,6 +167,7 @@ func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, f
 		// Блок уходит писателю целиком, без копии; читатель берет новый из пула.
 		b := buf.Bytes()
 		buf = bytes.NewBuffer(newBlock())
+		st.bytes.Add(int64(len(b)))
 		select {
 		case tw.blocks <- b:
 			return nil
@@ -184,14 +200,55 @@ func readPart(db *sql.DB, tk Task, tw *tableWriter, yearOffset int, st *stats, f
 	return n, send()
 }
 
+// faninOptions — параметры runFanin.
+type faninOptions struct {
+	gate       *workerGate // сколько потоков сейчас берут части (регулировка по ходу)
+	workers    int         // горутин-потоков (верхний предел регулировки)
+	perTable   int
+	yearOffset int
+	streak     *failureStreak
+	stopRun    context.CancelFunc // остановить всю заливку (предохранитель)
+}
+
+// faninEntry — часть в очереди; generation — попытка таблицы, к которой часть относится.
+type faninEntry struct {
+	task       Task
+	generation int
+}
+
+// faninTable — состояние таблицы: ее писатель, части и перезапуски.
+type faninTable struct {
+	tasks      []Task
+	writer     *tableWriter // nil — писатель этой попытки еще не запущен
+	generation int
+	restarts   int
+	completed  int // дочитано частей в текущей попытке
+}
+
 // runFanin — заливка задач схемой «много читателей — один COPY на таблицу».
-func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, workers, perTable, yearOffset int, st *stats) []string {
-	parts := map[string]int{}
+//
+// Обрыв связи с читателем -relay после того, как блоки части уже ушли в COPY, лечится только
+// заново всей таблицей: транзакция попытки откатывается (BEGIN; TRUNCATE; COPY — ни строки не
+// остается), а все части таблицы ставятся в очередь в новую попытку — их возьмут остальные
+// читатели. Перезапусков у таблицы не больше, чем читателей минус один; с одним читателем
+// таблица просто падает с ошибкой, как раньше.
+func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, options faninOptions, st *stats) []string {
+	tables := map[string]*faninTable{}
+	var pending []faninEntry
 	for _, tk := range tasks {
-		parts[tk.T.Name]++
+		state, ok := tables[tk.T.Name]
+		if !ok {
+			state = &faninTable{}
+			tables[tk.T.Name] = state
+		}
+		state.tasks = append(state.tasks, tk)
+		pending = append(pending, faninEntry{task: tk})
+	}
+	maxRestarts := 0
+	if relay != nil {
+		maxRestarts = len(relay.endpoints) - 1
 	}
 	var mu sync.Mutex
-	writers := map[string]*tableWriter{}
 	var errMu sync.Mutex
 	var errs []string
 	addErr := func(e string) {
@@ -200,11 +257,21 @@ func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, w
 		errMu.Unlock()
 		log.Print("ОШИБКА ", e)
 	}
-	// Итог таблицы — когда ее писатель закончил.
+	// Итог таблицы — когда ее писатель закончил; ошибка снятой (перезапущенной) попытки — не ошибка.
 	var wgW sync.WaitGroup
-	waitWriter := func(tw *tableWriter) {
+	waitWriter := func(state *faninTable, generation int, tw *tableWriter) {
 		defer wgW.Done()
-		if err := <-tw.done; err != nil {
+		err := <-tw.done
+		mu.Lock()
+		superseded := generation != state.generation
+		mu.Unlock()
+		if superseded {
+			return
+		}
+		if err != nil {
+			if options.streak.fired() && ctx.Err() != nil {
+				return
+			}
 			addErr(err.Error())
 			return
 		}
@@ -215,72 +282,154 @@ func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, w
 	// Очередь с ограничением читателей на таблицу: один процесс PG пишет таблицу примерно
 	// со скоростью 0,9 млн строк/с, и лишние читатели одной таблицы только ждали бы его —
 	// свободные потоки берут части других таблиц, и писателей работает несколько.
-	pending := append([]Task(nil), tasks...)
 	active := map[string]int{}
 	cond := sync.NewCond(&mu)
-	seen := map[string]bool{}
-	next := func() (Task, bool) {
+	stopWaiting := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		cond.Broadcast()
+		mu.Unlock()
+	})
+	defer stopWaiting()
+	next := func() (faninEntry, *tableWriter, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		for {
-			if len(pending) == 0 {
-				return Task{}, false
+			if len(pending) == 0 || ctx.Err() != nil {
+				return faninEntry{}, nil, false
 			}
-			for i, tk := range pending {
-				if active[tk.T.Name] < perTable {
-					pending = append(pending[:i], pending[i+1:]...)
-					active[tk.T.Name]++
-					if !seen[tk.T.Name] {
-						seen[tk.T.Name] = true
-						tw, ok := writers[tk.T.Name]
-						if !ok {
-							tw = startTableWriter(ctx, pg, tk.T, parts[tk.T.Name])
-							writers[tk.T.Name] = tw
-						}
+			for index, entry := range pending {
+				name := entry.task.T.Name
+				if active[name] < options.perTable {
+					pending = append(pending[:index], pending[index+1:]...)
+					active[name]++
+					state := tables[name]
+					if state.writer == nil {
+						state.writer = newTableWriter(ctx, pg, entry.task.T, len(state.tasks))
 						wgW.Add(1)
-						go waitWriter(tw)
+						go waitWriter(state, state.generation, state.writer)
 					}
-					return tk, true
+					return entry, state.writer, true
 				}
 			}
 			cond.Wait()
 		}
 	}
+	// restart — новая попытка таблицы после обрыва связи с читателем; вызывается под mu.
+	restart := func(state *faninTable, reason error) {
+		old := state.writer
+		state.generation++
+		state.restarts++
+		state.writer = nil
+		var kept []faninEntry
+		removed := 0
+		for _, entry := range pending {
+			if entry.task.T.Name == old.t.Name {
+				removed++
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		// Части новой попытки — в начало очереди: таблица уже начата, держать ее на хвосте незачем.
+		fresh := make([]faninEntry, 0, len(state.tasks)+len(kept))
+		for _, tk := range state.tasks {
+			fresh = append(fresh, faninEntry{task: tk, generation: state.generation})
+		}
+		pending = append(fresh, kept...)
+		st.done.Add(-int64(state.completed)) // дочитанные части снятой попытки прочитаются заново
+		state.completed = 0
+		old.cancel()
+		old.partsDone(removed)
+		log.Printf("таблица %s: обрыв связи с читателем (%v) — попытка откатывается, таблица заново целиком (перезапуск %d из %d)",
+			old.t.Name, reason, state.restarts, maxRestarts)
+		cond.Broadcast()
+	}
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for w := 0; w < options.workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var fx fixes
+			defer func() {
+				st.fxMu.Lock()
+				st.fx.nulChars += fx.nulChars
+				st.fxMu.Unlock()
+			}()
 			for {
-				tk, ok := next()
-				if !ok {
-					break
+				// Потоки сверх предела регулировки ждут здесь — между частями, не посреди COPY.
+				if !options.gate.acquire(ctx) {
+					return
 				}
-				mu.Lock()
-				tw := writers[tk.T.Name]
-				mu.Unlock()
+				entry, tw, ok := next()
+				if !ok {
+					options.gate.release()
+					return
+				}
+				tk := entry.task
+				var attempts *relayAttempts
+				if relay != nil {
+					attempts = newRelayAttempts()
+				}
 				t0 := time.Now()
-				n, err := readPart(db, tk, tw, yearOffset, st, &fx)
-				if err != nil {
+				var partFx fixes
+				n, err := readPart(db, tk, tw, options.yearOffset, st, &partFx, attempts)
+				ownFailure := err != nil && tw.ctx.Err() == nil // упала сама, а не снята вместе с таблицей
+				mu.Lock()
+				state := tables[tk.T.Name]
+				stale := entry.generation != state.generation
+				handled := false
+				var transport *relayTransportError
+				if err != nil && !stale && errors.As(err, &transport) && state.restarts < maxRestarts && ctx.Err() == nil {
+					restart(state, err)
+					handled = true
+				}
+				if err == nil && !stale {
+					state.completed++
+				}
+				mu.Unlock()
+				switch {
+				case err == nil:
+					if !stale {
+						fx.nulChars += partFx.nulChars
+					}
+					options.streak.success()
+					if tk.Parts > 1 && time.Since(t0) > 30*time.Second {
+						log.Printf("прочитано %s [%d/%d]: %d строк за %s", tk.T.Name, tk.Part, tk.Parts, n, time.Since(t0).Round(time.Second))
+					}
+				case handled || stale:
+					// Попытка таблицы снята — части пойдут заново.
+				case options.streak.fired() && ctx.Err() != nil:
+					tw.cancel()
+				default:
 					tw.cancel()
 					addErr(fmt.Sprintf("%s [%d/%d]: %v", tk.T.Name, tk.Part, tk.Parts, err))
-				} else if tk.Parts > 1 && time.Since(t0) > 30*time.Second {
-					log.Printf("прочитано %s [%d/%d]: %d строк за %s", tk.T.Name, tk.Part, tk.Parts, n, time.Since(t0).Round(time.Second))
+					if ownFailure && options.streak.observe(err, tk.T.Name, tk.T.MsName) {
+						log.Printf("предохранитель: %d частей подряд с одной ошибкой — заливка останавливается", options.streak.limit)
+						options.stopRun()
+					}
 				}
 				tw.partDone()
-				st.done.Add(1)
+				if !stale && !handled {
+					st.done.Add(1)
+				}
 				mu.Lock()
 				active[tk.T.Name]--
 				cond.Broadcast()
 				mu.Unlock()
+				options.gate.release()
 			}
-			st.fxMu.Lock()
-			st.fx.nulChars += fx.nulChars
-			st.fxMu.Unlock()
 		}()
 	}
 	wg.Wait()
+	// Части, которые так и не взяли (остановка), — писателям: иначе их поток не закроется.
+	mu.Lock()
+	for _, entry := range pending {
+		if state := tables[entry.task.T.Name]; state.writer != nil && entry.generation == state.generation {
+			state.writer.cancel()
+			state.writer.partDone()
+		}
+	}
+	pending = nil
+	mu.Unlock()
 	wgW.Wait()
 	return errs
 }

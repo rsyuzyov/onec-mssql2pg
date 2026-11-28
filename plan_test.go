@@ -245,3 +245,44 @@ func TestQueryHint(t *testing.T) {
 		t.Fatalf("лишняя подсказка: %s", query)
 	}
 }
+
+// Несколько читателей-помощников: их ЦП не в счет источника, поток каждого — в строке плана.
+func TestComputePlanSeveralReaders(t *testing.T) {
+	single := standInputs()
+	single.Reader, single.RelayAddress, single.RelayReaders = "relay", "reader1:5480", 1
+	single.Probe = probeResult{ThroughRelay: true, RelayCompress: "none", Steps: []probeStep{
+		{Threads: 1, RowsPerSecond: 500_000, RawBytesPerSecond: 60 * megabyte, WireBytesPerSecond: 60 * megabyte, UtilityCores: 0.3, SourceSQLCores: 0.15},
+	}}
+	several := single
+	several.RelayAddress, several.RelayReaders = "reader1:5480,reader2:5480", 2
+	several.RelayProblems = map[string]string{"reader2:5480": "connection refused"}
+	several.Probe.Steps = []probeStep{{Threads: 1, RowsPerSecond: 500_000, RawBytesPerSecond: 60 * megabyte, WireBytesPerSecond: 60 * megabyte,
+		UtilityCores: 0.3, SourceSQLCores: 0.15, PerReader: []readerRate{{Address: "reader1:5480", WireBytesPerSecond: 40 * megabyte},
+			{Address: "reader2:5480", WireBytesPerSecond: 20 * megabyte}}}}
+	sourceCap := func(result planResult) string {
+		for _, line := range result.Lines {
+			if strings.TrimSpace(line.Name) == "ЦП источника" {
+				return line.Value
+			}
+		}
+		return ""
+	}
+	singleResult := computePlan(single, profiles["balanced"], planOverrides{}, true)
+	severalResult := computePlan(several, profiles["balanced"], planOverrides{}, true)
+	// 12 ядер × 88 % × 50 % = 5,3 ядра: с читателем на источнике по 1,15 на поток — 4, помощники вне — по 0,15 — 35.
+	if sourceCap(singleResult) != "4" || sourceCap(severalResult) != "35" {
+		t.Fatalf("предел ЦП источника: один читатель %q, два %q", sourceCap(singleResult), sourceCap(severalResult))
+	}
+	var readersLine string
+	for _, line := range severalResult.Lines {
+		if line.Name == "читатели" {
+			readersLine = line.Reason
+		}
+	}
+	if !strings.Contains(readersLine, "reader2:5480 20.0 МБ/с") || !strings.Contains(readersLine, "всего 60.0 МБ/с") {
+		t.Fatalf("строка читателей: %q", readersLine)
+	}
+	if !hasWarning(severalResult, "reader2:5480 недоступен") {
+		t.Fatalf("нет предупреждения о недоступном читателе: %v", severalResult.Warnings)
+	}
+}
