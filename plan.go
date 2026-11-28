@@ -92,10 +92,12 @@ type tableBrief struct {
 }
 
 type tablesInfo struct {
-	Count   int          `json:"count"`
-	Rows    int64        `json:"rows"`
-	SizeMB  int64        `json:"sizeMB"`
-	Largest []tableBrief `json:"largest"`
+	Count     int          `json:"count"`
+	Rows      int64        `json:"rows"`
+	SizeMB    int64        `json:"sizeMB"`
+	Largest   []tableBrief `json:"largest"`
+	LOBTables int          `json:"lobTables,omitempty"` // таблиц с LOB-колонками
+	LOBSizeMB int64        `json:"lobSizeMB,omitempty"` // их объем
 }
 
 type probeStep struct {
@@ -125,6 +127,19 @@ type probeResult struct {
 	CompressionRatio float64     `json:"compressionRatio"` // zstd fastest на выборке (или фактическое в канале); 0 — неизвестно
 	StoppedReason    string      `json:"stoppedReason,omitempty"`
 	Skipped          string      `json:"skipped,omitempty"`
+	TableHasLOB      bool        `json:"tableHasLob,omitempty"` // замер шел по LOB-таблице (других с ключом нет): канал по нему не определяется
+	LOB              *lobProbe   `json:"lob,omitempty"`         // отдельный замер чтения самой большой LOB-таблицы
+}
+
+// lobProbe — чтение самой большой таблицы с LOB одним потоком: для оценки времени, канал по нему не определяется.
+type lobProbe struct {
+	Table              string  `json:"table"`
+	Threads            int     `json:"threads"`
+	Seconds            float64 `json:"seconds"`
+	RowsPerSecond      float64 `json:"rowsPerSecond"`
+	RawBytesPerSecond  float64 `json:"rawBytesPerSecond"`
+	WireBytesPerSecond float64 `json:"wireBytesPerSecond"`
+	Skipped            string  `json:"skipped,omitempty"`
 }
 
 type planInputs struct {
@@ -366,6 +381,8 @@ func computePlan(inputs planInputs, spec profileSpec, overrides planOverrides, r
 	steps := inputs.Probe.Steps
 	single, haveSingle := singleStep(steps)
 	saturationThreads, plateau, saturated := saturationOf(steps)
+	// Замер по LOB-таблице (других с ключом нет) мерит диск источника, а не канал: ширину по нему не выводим.
+	linkFromProbe := !inputs.Probe.TableHasLOB
 
 	// Канал: -link, иначе полка замера, похожая на стандартный канал, иначе «не меньше наблюдаемого».
 	linkBytes, linkReason := inputs.LinkBytesPerSecond, "задан -link"
@@ -378,7 +395,7 @@ func computePlan(inputs planInputs, spec profileSpec, overrides planOverrides, r
 			bottleneck = "ЦП источника"
 		case linkBytes > 0 && plateau.WireBytesPerSecond >= 0.85*linkBytes:
 			bottleneck = "сеть"
-		case linkBytes == 0 && matchStandardLink(plateau.WireBytesPerSecond) > 0:
+		case linkBytes == 0 && linkFromProbe && matchStandardLink(plateau.WireBytesPerSecond) > 0:
 			bottleneck = "сеть"
 			linkBytes = matchStandardLink(plateau.WireBytesPerSecond)
 			linkReason = fmt.Sprintf("полка замера %s ≈ канал %s", formatRate(plateau.WireBytesPerSecond), formatLink(linkBytes))
@@ -386,7 +403,7 @@ func computePlan(inputs planInputs, spec profileSpec, overrides planOverrides, r
 			bottleneck = "источник (диск или канал), точнее не видно"
 		}
 	}
-	if linkBytes == 0 && len(steps) > 0 {
+	if linkBytes == 0 && len(steps) > 0 && linkFromProbe {
 		var observed float64
 		for _, step := range steps {
 			observed = math.Max(observed, step.WireBytesPerSecond)
@@ -592,6 +609,15 @@ func computePlan(inputs planInputs, spec profileSpec, overrides planOverrides, r
 		addLine("-net-limit", formatRate(netLimit), netReason)
 	} else {
 		addLine("-net-limit", "нет", netReason)
+	}
+	if inputs.Probe.TableHasLOB {
+		warn("замер шел по таблице с LOB (%s) — других с ключом нет: ширина канала по нему не определяется, задай -link", inputs.Probe.Table)
+	}
+	if lobLine, lobReason := lobPlanLine(inputs); lobLine != "" {
+		addLine("LOB", lobLine, lobReason)
+	}
+	if estimate, reason := estimateDuration(inputs, workers, netLimit, compress != "none", ratio); estimate != "" {
+		addLine("оценка времени", estimate, reason)
 	}
 
 	// Части таблиц — пропорционально объему: около четырех частей на поток по всей базе.
@@ -824,6 +850,9 @@ func printInputs(output io.Writer, inputs planInputs) {
 		}
 		fmt.Fprintf(output, " %s %s строк %s;", table.Name, formatCount(float64(table.Rows)), formatMB(table.SizeMB))
 	}
+	if inputs.Tables.LOBTables > 0 {
+		fmt.Fprintf(output, " с LOB %d таблиц, %s;", inputs.Tables.LOBTables, formatMB(inputs.Tables.LOBSizeMB))
+	}
 	fmt.Fprintln(output)
 	readerText := inputs.Reader
 	if inputs.ReaderNote != "" {
@@ -893,6 +922,17 @@ func printInputs(output io.Writer, inputs planInputs) {
 	if probe.StoppedReason != "" {
 		fmt.Fprintf(output, "  замер остановлен: %s\n", probe.StoppedReason)
 	}
+	if probe.TableHasLOB {
+		fmt.Fprintln(output, "  ⚠ таблица замера с LOB (других с ключом нет): ширина канала по замеру не определяется")
+	}
+	if lob := probe.LOB; lob != nil {
+		if lob.Skipped != "" {
+			fmt.Fprintf(output, "  LOB: %s — замер не прошел: %s\n", lob.Table, lob.Skipped)
+		} else {
+			fmt.Fprintf(output, "  LOB: %s, %d поток — %s строк/с, COPY %.1f МБ/с, поток %.1f МБ/с (для оценки времени, канал по нему не определяется)\n",
+				lob.Table, lob.Threads, formatCount(lob.RowsPerSecond), lob.RawBytesPerSecond/(1<<20), lob.WireBytesPerSecond/(1<<20))
+		}
+	}
 }
 
 // printPlan — параметры профиля с причинами и предупреждения.
@@ -953,4 +993,109 @@ func readPlanFile(path string) (planInputs, error) {
 		return planInputs{}, fmt.Errorf("-plan-file %s: версия %d не поддерживается", path, file.Version)
 	}
 	return file.Inputs, nil
+}
+
+// lobPlanLine — строка плана о таблицах с LOB: сколько, объем и скорость чтения на пробе (если мерили).
+func lobPlanLine(inputs planInputs) (value, reason string) {
+	if inputs.Tables.LOBTables == 0 {
+		return "", ""
+	}
+	value = fmt.Sprintf("%d табл., %s", inputs.Tables.LOBTables, formatMB(inputs.Tables.LOBSizeMB))
+	lob := inputs.Probe.LOB
+	switch {
+	case lob != nil && lob.Skipped == "" && lob.Seconds > 0:
+		reason = fmt.Sprintf("чтение %s на пробе (%s, %d поток); канал по ним не определяется", formatRate(lob.RawBytesPerSecond), lob.Table, lob.Threads)
+	case lob != nil && lob.Skipped != "":
+		reason = fmt.Sprintf("замер LOB не прошел (%s); канал по ним не определяется", lob.Skipped)
+	case inputs.Probe.TableHasLOB:
+		reason = fmt.Sprintf("основной замер шел по LOB-таблице %s — других с ключом нет", inputs.Probe.Table)
+	default:
+		reason = "не мерили; канал по ним не определяется"
+	}
+	return value, reason
+}
+
+// estimateDuration — грубая оценка времени чтения: таблицы без LOB — скоростью замера на ступени не выше
+// workers (и не выше предела сети), таблицы с LOB — скоростью пробы LOB в один поток. Рост с потоками выше
+// измеренного не учитывается, поэтому это оценка сверху; запись в PG (один COPY на таблицу) — отдельный предел.
+func estimateDuration(inputs planInputs, workers int, netLimit float64, compressed bool, ratio float64) (value, reason string) {
+	var rawRate float64
+	measuredThreads := 0
+	for _, step := range inputs.Probe.Steps {
+		if step.Threads <= workers && step.Threads > measuredThreads && step.RawBytesPerSecond > 0 {
+			rawRate, measuredThreads = step.RawBytesPerSecond, step.Threads
+		}
+	}
+	if inputs.Probe.TableHasLOB {
+		rawRate = 0 // замер по LOB — для таблиц без LOB скорость неизвестна
+	}
+	if netLimit > 0 {
+		rawLimit := netLimit
+		if compressed && ratio > 1 {
+			rawLimit = netLimit * ratio
+		}
+		if rawRate == 0 || rawLimit < rawRate {
+			rawRate = rawLimit
+		}
+	}
+	plainMB := inputs.Tables.SizeMB - inputs.Tables.LOBSizeMB
+	var parts []string
+	var totalSeconds float64
+	known := true
+	if plainMB > 0 {
+		if rawRate > 0 {
+			seconds := float64(plainMB) * (1 << 20) / rawRate
+			totalSeconds += seconds
+			source := fmt.Sprintf("замер %d потоков", measuredThreads)
+			if measuredThreads == 0 {
+				source = "предел сети"
+			}
+			parts = append(parts, fmt.Sprintf("без LOB %s при %s (%s) ≈ %s", formatMB(plainMB), formatRate(rawRate), source, formatDuration(seconds)))
+		} else {
+			known = false
+			parts = append(parts, fmt.Sprintf("без LOB %s — скорость неизвестна", formatMB(plainMB)))
+		}
+	}
+	if inputs.Tables.LOBSizeMB > 0 {
+		lob := inputs.Probe.LOB
+		lobRate := 0.0
+		if lob != nil && lob.Skipped == "" {
+			lobRate = lob.RawBytesPerSecond
+		} else if inputs.Probe.TableHasLOB {
+			lobRate = rawRate
+			for _, step := range inputs.Probe.Steps {
+				if step.Threads <= workers && step.RawBytesPerSecond > lobRate {
+					lobRate = step.RawBytesPerSecond
+				}
+			}
+		}
+		if lobRate > 0 {
+			seconds := float64(inputs.Tables.LOBSizeMB) * (1 << 20) / lobRate
+			totalSeconds += seconds
+			parts = append(parts, fmt.Sprintf("LOB %s при %s (проба) ≈ %s", formatMB(inputs.Tables.LOBSizeMB), formatRate(lobRate), formatDuration(seconds)))
+		} else {
+			known = false
+			parts = append(parts, fmt.Sprintf("LOB %s — скорость неизвестна", formatMB(inputs.Tables.LOBSizeMB)))
+		}
+	}
+	if len(parts) == 0 {
+		return "", ""
+	}
+	if !known {
+		return "?", strings.Join(parts, "; ")
+	}
+	return "≤ " + formatDuration(totalSeconds), strings.Join(parts, " + ") + "; сумма — оценка сверху: рост с потоками выше замера не учтен, а LOB-таблицы делятся на части и идут параллельно с остальными"
+}
+
+// formatDuration — «1 ч 05 мин», «12 мин», «45 с».
+func formatDuration(seconds float64) string {
+	switch {
+	case seconds < 60:
+		return fmt.Sprintf("%.0f с", seconds)
+	case seconds < 3600:
+		return fmt.Sprintf("%.0f мин", math.Ceil(seconds/60))
+	default:
+		totalMinutes := int(math.Ceil(seconds / 60))
+		return fmt.Sprintf("%d ч %02d мин", totalMinutes/60, totalMinutes%60)
+	}
 }

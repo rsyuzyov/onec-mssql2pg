@@ -127,6 +127,16 @@ func TestComputePlan(t *testing.T) {
 	}
 }
 
+// planLineFull — значение и причина строки плана.
+func planLineFull(result planResult, name string) (value, reason string) {
+	for _, line := range result.Lines {
+		if line.Name == name {
+			return line.Value, line.Reason
+		}
+	}
+	return "", ""
+}
+
 func planLineValue(result planResult, name string) string {
 	for _, line := range result.Lines {
 		if line.Name == name {
@@ -293,5 +303,71 @@ func TestLinuxIdlePercent(t *testing.T) {
 		if gotIdle := linuxIdlePercent(testCase.sqlPercent); gotIdle != testCase.wantIdle {
 			t.Errorf("SQL %.0f %%: свободно %.0f %%, ожидалось %.0f %%", testCase.sqlPercent, gotIdle, testCase.wantIdle)
 		}
+	}
+}
+
+// Замер — по крупнейшей таблице без LOB; таблицы с LOB — отдельно, крупнейшая из них.
+func TestProbeTableSkipsLOB(t *testing.T) {
+	key := []KeyCol{{Name: "_IDRRef", Type: "binary(16)"}}
+	lobReference := &Table{Name: "_reference500", SizeMB: 36_000, Keys: key, Cols: []Col{{Name: "_idrref", MsType: "binary", MsLen: 16}, {Name: "_fld501", MsType: "image", MsLen: 16}}}
+	lobStorage := &Table{Name: "_inforg10", SizeMB: 20_000, Keys: key, Cols: []Col{{Name: "_fld11", MsType: "varbinary", MsLen: -1}}}
+	tabularPart := &Table{Name: "_document200_vt300", SizeMB: 26_000, Keys: key, Cols: []Col{{Name: "_fld305", MsType: "nvarchar", MsLen: 300}, {Name: "_fld304", MsType: "numeric", MsLen: 9}}}
+	heapWithoutKey := &Table{Name: "_inforgsl1", SizeMB: 50_000, Cols: []Col{{Name: "_fld1", MsType: "nvarchar", MsLen: 50}}}
+	register := &Table{Name: "_accumrg100", SizeMB: 12_000, Keys: key, Cols: []Col{{Name: "_fld106", MsType: "nvarchar", MsLen: 50}}}
+	tables := []*Table{lobReference, lobStorage, tabularPart, heapWithoutKey, register}
+	if probeTable := largestTable(tables); probeTable != tabularPart {
+		t.Fatalf("замер по %s, ожидалась крупнейшая без LOB с ключом _document200_vt300", probeTable.Name)
+	}
+	if lobTable := largestLOBTable(tables); lobTable != lobReference {
+		t.Fatalf("LOB-замер по %v, ожидалась _reference500", lobTable)
+	}
+	for _, testCase := range []struct {
+		column Col
+		lob    bool
+	}{{Col{MsType: "nvarchar", MsLen: -1}, true}, {Col{MsType: "varchar", MsLen: -1}, true}, {Col{MsType: "ntext", MsLen: 16}, true},
+		{Col{MsType: "text", MsLen: 16}, true}, {Col{MsType: "xml", MsLen: -1}, true}, {Col{MsType: "nvarchar", MsLen: 8000}, false},
+		{Col{MsType: "binary", MsLen: 16}, false}, {Col{MsType: "varbinary", MsLen: 8000}, false}} {
+		if got := tableHasLOB(&Table{Cols: []Col{testCase.column}}); got != testCase.lob {
+			t.Errorf("%s(%d): LOB %v, ожидалось %v", testCase.column.MsType, testCase.column.MsLen, got, testCase.lob)
+		}
+	}
+	// Только LOB-таблицы с ключом — замер по крупнейшей из них (как раньше), отдельного LOB-замера не нужно.
+	onlyLOB := []*Table{lobStorage, lobReference, heapWithoutKey}
+	if probeTable := largestTable(onlyLOB); probeTable != lobReference {
+		t.Fatalf("без таблиц без LOB замер по %s, ожидалась _reference500", probeTable.Name)
+	}
+}
+
+// LOB в плане: отдельная строка, учет в оценке времени; канал по LOB-замеру не выводится, -link главнее.
+func TestComputePlanLOB(t *testing.T) {
+	inputs := standInputs()
+	inputs.Tables.LOBTables, inputs.Tables.LOBSizeMB = 3, 36_000
+	inputs.Probe.LOB = &lobProbe{Table: "_reference500", Threads: 1, Seconds: 10, RawBytesPerSecond: 15 * megabyte, WireBytesPerSecond: 15 * megabyte}
+	result := computePlan(inputs, profiles["max"], planOverrides{}, false)
+	lobValue, lobReason := planLineFull(result, "LOB")
+	if lobValue != "3 табл., 35 ГБ" || !strings.Contains(lobReason, "15.0 МБ/с на пробе") {
+		t.Fatalf("строка LOB: %q / %q", lobValue, lobReason)
+	}
+	estimate, estimateReason := planLineFull(result, "оценка времени")
+	t.Log(estimateReason)
+	// без LOB 144 000 МБ при полке 2 потоков (max дает 2 потока) 118 МБ/с ≈ 21 мин; LOB 36 000 МБ при 15 МБ/с = 40 мин
+	if estimate != "≤ 1 ч 01 мин" {
+		t.Fatalf("оценка времени: %q", estimate)
+	}
+
+	// Замер только по LOB-таблице: ширина канала по нему не выводится — предел gentle не ставится, просьба задать -link.
+	lobOnly := standInputs()
+	lobOnly.Probe.TableHasLOB = true
+	lobOnly.Probe.Table = "_reference500"
+	lobOnly.Probe.Steps = []probeStep{{Threads: 1, RowsPerSecond: 1000, RawBytesPerSecond: 15 * megabyte, WireBytesPerSecond: 15 * megabyte, UtilityCores: 0.1, SourceSQLCores: 0.2},
+		{Threads: 2, RowsPerSecond: 1000, RawBytesPerSecond: 15 * megabyte, WireBytesPerSecond: 15 * megabyte, UtilityCores: 0.1, SourceSQLCores: 0.2}}
+	gentle := computePlan(lobOnly, profiles["gentle"], planOverrides{}, false)
+	if gentle.NetLimitBytesPerSecond != 0 || !hasWarning(gentle, "задай -link") {
+		t.Fatalf("gentle по LOB-замеру: предел %.1f МБ/с, предупреждения %v", gentle.NetLimitBytesPerSecond/megabyte, gentle.Warnings)
+	}
+	lobOnly.LinkBytesPerSecond = 125 * megabyte
+	withLink := computePlan(lobOnly, profiles["gentle"], planOverrides{}, false)
+	if math.Abs(withLink.NetLimitBytesPerSecond-50*megabyte) > 1 {
+		t.Fatalf("gentle с -link 1 Гбит/с: предел %.1f МБ/с, ожидалось 40 %% = 50 МБ/с", withLink.NetLimitBytesPerSecond/megabyte)
 	}
 }

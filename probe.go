@@ -185,6 +185,10 @@ func collectTablesInfo(tables []*Table) tablesInfo {
 	for index, table := range ordered {
 		info.Rows += table.Rows
 		info.SizeMB += table.SizeMB
+		if tableHasLOB(table) {
+			info.LOBTables++
+			info.LOBSizeMB += table.SizeMB
+		}
 		if index < 10 {
 			info.Largest = append(info.Largest, tableBrief{Name: table.Name, Rows: table.Rows, SizeMB: table.SizeMB})
 		}
@@ -490,19 +494,55 @@ func probeReadTask(ctx context.Context, db *sql.DB, task Task, yearOffset int, t
 	return source.finish()
 }
 
-// largestTable — таблица для замера: самая большая по объему, с ключом (чтобы резалась на части).
+// tableHasLOB — в таблице есть колонка большого объекта: (n)varchar(max), varbinary(max), image, (n)text, xml.
+// Такие таблицы читаются с другой скоростью (LOB-страницы вне строки, у холодной таблицы — случайное чтение
+// диска), поэтому канал по ним не определяется.
+func tableHasLOB(table *Table) bool {
+	for _, column := range table.Cols {
+		switch column.MsType {
+		case "image", "text", "ntext", "xml":
+			return true
+		case "varchar", "nvarchar", "varbinary":
+			if column.MsLen == -1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// largestTable — таблица для замера: самая большая по объему, с ключом (чтобы резалась на части) и без LOB.
+// Замер по LOB-таблице мерит диск источника, а не канал (28.11: холодный справочник с image — 15 МБ/с, и план
+// gentle ставил предел сети 4,5 МБ/с). Таблиц без LOB с ключом нет — берется самая большая с ключом, любая.
 func largestTable(tables []*Table) *Table {
-	var best *Table
+	var best, bestAny *Table
 	for _, table := range tables {
 		if len(table.Keys) == 0 {
 			continue
 		}
-		if best == nil || table.SizeMB > best.SizeMB {
+		if bestAny == nil || table.SizeMB > bestAny.SizeMB {
+			bestAny = table
+		}
+		if !tableHasLOB(table) && (best == nil || table.SizeMB > best.SizeMB) {
 			best = table
 		}
 	}
+	if best == nil {
+		best = bestAny
+	}
 	if best == nil && len(tables) > 0 {
 		best = tables[0]
+	}
+	return best
+}
+
+// largestLOBTable — самая большая таблица с LOB и ключом (для отдельного замера чтения LOB); nil — таких нет.
+func largestLOBTable(tables []*Table) *Table {
+	var best *Table
+	for _, table := range tables {
+		if len(table.Keys) > 0 && tableHasLOB(table) && (best == nil || table.SizeMB > best.SizeMB) {
+			best = table
+		}
 	}
 	return best
 }
@@ -550,6 +590,27 @@ func (planContext planRunContext) gather(ctx context.Context, spec profileSpec) 
 	}
 	log.Printf("замер: таблица %s, ступени %v потоков по %d с, только чтение", table.Name, config.threadSteps, planContext.probeSeconds)
 	inputs.Probe = runProbe(ctx, planContext.db, table, config)
+	inputs.Probe.TableHasLOB = tableHasLOB(table)
+	// LOB-таблицы канал не определяют, но время заливки — да: одна ступень в один поток на самой большой из них.
+	if lobTable := largestLOBTable(planContext.tables); lobTable != nil && lobTable != table && inputs.Probe.StoppedReason == "" && ctx.Err() == nil {
+		lobConfig := config
+		lobConfig.threadSteps = []int{1}
+		log.Printf("замер LOB: таблица %s, 1 поток %d с, только чтение", lobTable.Name, planContext.probeSeconds)
+		lobResult := runProbe(ctx, planContext.db, lobTable, lobConfig)
+		lob := &lobProbe{Table: lobTable.Name, Threads: 1}
+		switch {
+		case lobResult.Skipped != "":
+			lob.Skipped = lobResult.Skipped
+		case len(lobResult.Steps) == 0:
+			lob.Skipped = lobResult.StoppedReason
+		default:
+			lob.Seconds = lobResult.Steps[0].Seconds
+			lob.RowsPerSecond = lobResult.Steps[0].RowsPerSecond
+			lob.RawBytesPerSecond = lobResult.Steps[0].RawBytesPerSecond
+			lob.WireBytesPerSecond = lobResult.Steps[0].WireBytesPerSecond
+		}
+		inputs.Probe.LOB = lob
+	}
 	return inputs
 }
 
