@@ -56,7 +56,43 @@ func sourceLoad(ctx context.Context, db *sql.DB, count int) (idlePercent, sqlPer
 	if records == 0 {
 		return -1, -1, errors.New("монитор планировщика пуст")
 	}
-	return idleSum / float64(records), sqlSum / float64(records), nil
+	idlePercent, sqlPercent = idleSum/float64(records), sqlSum/float64(records)
+	if sourceOnLinux(ctx, db) {
+		linuxIdleNote.Do(func() {
+			log.Printf("источник — SQL Server на Linux: монитор планировщика не заполняет SystemIdle, свободное ЦП VM считаю как 100 %% − ЦП SQL Server (чужие процессы VM не видны)")
+		})
+		idlePercent = linuxIdlePercent(sqlPercent)
+	}
+	return idlePercent, sqlPercent, nil
+}
+
+// SQL Server на Linux пишет в монитор планировщика SystemIdle = 0 при простаивающей VM (проверено 28.11.2026:
+// 2022 CU28 в Docker в LXC — SystemIdle 0 во всех записях, ЦП контейнера 0,01 ядра), и без поправки опись
+// видит «VM занята 100 %»: замер плана не идет, gentle дает один поток, -autotune только снимает потоки.
+// Поэтому на Linux свободное — 100 % − ЦП SQL Server: нагрузку других процессов VM так не видно.
+var (
+	sourceLinuxCache sync.Map // *sql.DB → bool
+	linuxIdleNote    sync.Once
+)
+
+// sourceOnLinux — источник работает на Linux (sys.dm_os_host_info, SQL Server 2017+; нет представления — Windows).
+func sourceOnLinux(ctx context.Context, db *sql.DB) bool {
+	if cached, ok := sourceLinuxCache.Load(db); ok {
+		return cached.(bool)
+	}
+	var platform sql.NullString
+	err := db.QueryRowContext(ctx, "select host_platform from sys.dm_os_host_info").Scan(&platform)
+	if err != nil && ctx.Err() != nil {
+		return false // отмена — не запоминаем
+	}
+	onLinux := err == nil && strings.EqualFold(strings.TrimSpace(platform.String), "Linux")
+	sourceLinuxCache.Store(db, onLinux)
+	return onLinux
+}
+
+// linuxIdlePercent — свободное ЦП VM на Linux-источнике по одной загрузке SQL Server.
+func linuxIdlePercent(sqlPercent float64) float64 {
+	return min(max(100-sqlPercent, 0), 100)
 }
 
 // sourceSQLCPUSeconds — ЦП процесса SQL Server (сумма по его потокам), секунд: разность двух

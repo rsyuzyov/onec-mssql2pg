@@ -286,3 +286,12 @@ func TestComputePlanSeveralReaders(t *testing.T) {
 		t.Fatalf("нет предупреждения о недоступном читателе: %v", severalResult.Warnings)
 	}
 }
+
+// На Linux-источнике свободное ЦП — по загрузке SQL Server (SystemIdle там 0).
+func TestLinuxIdlePercent(t *testing.T) {
+	for _, testCase := range []struct{ sqlPercent, wantIdle float64 }{{0, 100}, {14, 86}, {100, 0}, {130, 0}, {-5, 100}} {
+		if gotIdle := linuxIdlePercent(testCase.sqlPercent); gotIdle != testCase.wantIdle {
+			t.Errorf("SQL %.0f %%: свободно %.0f %%, ожидалось %.0f %%", testCase.sqlPercent, gotIdle, testCase.wantIdle)
+		}
+	}
+}
