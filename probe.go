@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"runtime"
 	"sort"
 	"strings"
@@ -343,12 +344,17 @@ func runProbe(ctx context.Context, db *sql.DB, table *Table, config probeConfig)
 		}
 		log.Printf("замер: %d потоков — %s строк/с, COPY %s, сеть %s, ЦП утилиты %.2f ядра, ЦП SQL %.2f ядра",
 			threads, formatCount(step.RowsPerSecond), formatRate(step.RawBytesPerSecond), formatRate(step.WireBytesPerSecond), step.UtilityCores, step.SourceSQLCores)
-		// Ступень дала меньше предыдущей — это может быть шум (холодные части, чужая нагрузка): повторяем один раз
-		// на новых частях и берем лучшую из двух попыток. Подтвержденный провал saturationOf считает за две неудачи.
-		if previousCount := len(result.Steps); previousCount > 0 && step.RowsPerSecond < result.Steps[previousCount-1].RowsPerSecond && ctx.Err() == nil {
+		// Ступень без роста (меньше +15 % к лучшей из предыдущих) — это может быть шум (холодные части, чужая
+		// нагрузка): повторяем один раз на новых частях и берем лучшую из двух попыток. Стенд 28.11: 2 потока дали
+		// 422 тыс. строк/с против 469 у одного, повтор — 825 тыс.; без повтора gentle получал -workers 1.
+		bestBefore := 0.0
+		for _, previousStep := range result.Steps {
+			bestBefore = math.Max(bestBefore, previousStep.RowsPerSecond)
+		}
+		if bestBefore > 0 && step.RowsPerSecond < bestBefore*growthThreshold && ctx.Err() == nil {
 			retryStep, _, retryErr := probeOneStep(ctx, db, tasks, &nextPart, threads, config, false)
 			if retryErr == nil {
-				log.Printf("замер: %d потоков повторно (первая попытка ниже предыдущей ступени) — %s строк/с, COPY %s",
+				log.Printf("замер: %d потоков повторно (первая попытка без роста к предыдущим) — %s строк/с, COPY %s",
 					threads, formatCount(retryStep.RowsPerSecond), formatRate(retryStep.RawBytesPerSecond))
 				firstRows := step.RowsPerSecond
 				if retryStep.RowsPerSecond > step.RowsPerSecond {
