@@ -517,3 +517,64 @@ func TestAutotuneBusyLimit(t *testing.T) {
 		t.Fatalf("max: %.0f", limit)
 	}
 }
+
+// laterCutListener — первые intact соединений отдает целиком, следующие обрывает после limit байт:
+// читатель успевает отдать часть таблицы целиком и только потом падает.
+type laterCutListener struct {
+	net.Listener
+	intact   int
+	limit    int
+	accepted *atomic.Int64
+}
+
+func (listener laterCutListener) Accept() (net.Conn, error) {
+	conn, err := listener.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if listener.accepted.Add(1) <= int64(listener.intact) {
+		return conn, nil
+	}
+	return &cutConn{Conn: conn, left: listener.limit}, nil
+}
+
+// Перезапуск таблицы после того, как упавший читатель уже отдал ей целую часть: строки этой части уходят из
+// счетчика вместе с откатом попытки (полный прогон 28.11: итог «строк 293 994 344» при 266 192 000 залитых).
+func TestFaninRestartKeepsRowCount(t *testing.T) {
+	writers := useFakeWriters(t)
+	token := []byte("test-token-0123456789")
+	const rowCount = 40000
+	brokenServer := &relayServer{token: token, openSource: func(ctx context.Context, task Task, yearOffset int, fx *fixes, tuning readTuning) (rowSource, error) {
+		return &fakeSource{total: rowCount}, nil
+	}}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startTestServer(t, brokenServer, laterCutListener{Listener: listener, intact: 1, limit: 1_500_000, accepted: &atomic.Int64{}})
+	_, healthy := startReader(t, token, rowCount, 0)
+	client := testClient(token, "none", listener.Addr().String(), healthy)
+	savedRelay, savedDown := relay, relayDownPeriod
+	relay, relayDownPeriod = client, time.Hour
+	defer func() { relay, relayDownPeriod = savedRelay, savedDown }()
+
+	big := &Table{Name: "_big", MsName: "_Big"}
+	tasks := splitTasks(big, 6)
+	st := &stats{total: int64(len(tasks))}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	errs := runFanin(ctx, nil, nil, tasks, faninOptions{gate: newWorkerGate(2), workers: 2, perTable: 2,
+		streak: &failureStreak{limit: 20}, stopRun: cancel}, st)
+	if len(errs) != 0 {
+		t.Fatalf("ошибки: %v", errs)
+	}
+	if brokenServer.counters.parts.Load() == 0 || writers.rollbacks.Load() == 0 {
+		t.Fatalf("сценарий не сложился: упавший читатель отдал частей %d, откатов %d", brokenServer.counters.parts.Load(), writers.rollbacks.Load())
+	}
+	if writers.commits["_big"] != 1 || writers.committed["_big"] != 6*int64(len(expectedRows(rowCount))) {
+		t.Fatalf("коммитов %v, байт %v", writers.commits, writers.committed)
+	}
+	if st.done.Load() != st.total || st.rows.Load() != 6*rowCount {
+		t.Fatalf("задач %d из %d, строк %d — ожидалось %d", st.done.Load(), st.total, st.rows.Load(), 6*rowCount)
+	}
+}

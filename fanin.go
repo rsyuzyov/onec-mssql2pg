@@ -223,6 +223,8 @@ type faninTable struct {
 	generation int
 	restarts   int
 	completed  int // дочитано частей в текущей попытке
+	// строк в дочитанных частях текущей попытки: при перезапуске таблицы они уходят из счетчика вместе с откатом
+	completedRows int64
 }
 
 // runFanin — заливка задач схемой «много читателей — один COPY на таблицу».
@@ -336,7 +338,8 @@ func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, o
 		}
 		pending = append(fresh, kept...)
 		st.done.Add(-int64(state.completed)) // дочитанные части снятой попытки прочитаются заново
-		state.completed = 0
+		st.rows.Add(-state.completedRows)    // и их строки откатятся с транзакцией попытки (иначе итог «строк» больше залитого)
+		state.completed, state.completedRows = 0, 0
 		old.cancel()
 		old.partsDone(removed)
 		log.Printf("таблица %s: обрыв связи с читателем (%v) — попытка откатывается, таблица заново целиком (перезапуск %d из %d)",
@@ -384,6 +387,10 @@ func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, o
 				}
 				if err == nil && !stale {
 					state.completed++
+					state.completedRows += n
+				}
+				if err == nil && stale {
+					st.rows.Add(-n) // часть дочитана, но ее попытка уже снята — строки откатятся
 				}
 				mu.Unlock()
 				switch {
