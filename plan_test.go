@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -438,5 +439,58 @@ func TestLOBByAllocation(t *testing.T) {
 	// Замер — по крупнейшей не-LOB таблице: шапка с коротким nvarchar(max) годится.
 	if probeTable := largestTable([]*Table{fileReference, documentHeader}); probeTable != documentHeader {
 		t.Fatalf("замер по %s, ожидалась _document200", probeTable.Name)
+	}
+}
+
+// Порядок задач — по ожидаемому времени: LOB-справочник (объем вне строки × замедление LOB) раньше ТЧ большего
+// объема в строке; шапка с коротким nvarchar(max) — по объему, как обычная таблица.
+func TestTaskOrderByExpectedTime(t *testing.T) {
+	fileReference := &Table{Name: "_reference500", SizeMB: 20_000, Rows: 2_000_000, LOBMB: 18_000, LOBKnown: true}
+	tabularPart := &Table{Name: "_document200_vt300", SizeMB: 26_000, Rows: 90_000_000, LOBKnown: true}
+	register := &Table{Name: "_accumrg100", SizeMB: 12_000, Rows: 100_000_000, LOBKnown: true}
+	documentHeader := &Table{Name: "_document200", SizeMB: 1_400, Rows: 9_000_000, Cols: []Col{{MsType: "nvarchar", MsLen: -1}}, LOBKnown: true}
+	unknownLOB := &Table{Name: "_inforg10", SizeMB: 4_000, Rows: 1_000, Cols: []Col{{MsType: "image", MsLen: 16}}} // объем LOB не прочитан — весь размер
+	makeTasks := func(lobSlowdown float64) []Task {
+		var tasks []Task
+		for _, table := range []*Table{register, documentHeader, tabularPart, unknownLOB, fileReference} {
+			for part := 1; part <= 2; part++ {
+				tasks = append(tasks, Task{T: table, Part: part, Parts: 2, Est: expectedCost(table, lobSlowdown) / 2})
+			}
+		}
+		sortTasksByExpectedTime(tasks)
+		return tasks
+	}
+	order := func(tasks []Task) string {
+		var names []string
+		for _, task := range tasks {
+			names = append(names, fmt.Sprintf("%s/%d", task.T.Name, task.Part))
+		}
+		return strings.Join(names, " ")
+	}
+	// замедление 10 (без plan): справочник 2 000 + 18 000 × 10 = 182 000 «МБ», LOB без объема 40 000, ТЧ 26 000 + 100 байт × 90 млн строк ≈ 34 600
+	want := "_reference500/1 _reference500/2 _inforg10/1 _inforg10/2 _document200_vt300/1 _document200_vt300/2 _accumrg100/1 _accumrg100/2 _document200/1 _document200/2"
+	if got := order(makeTasks(0)); got != want {
+		t.Fatalf("порядок без plan:\n%s\nожидалось\n%s", got, want)
+	}
+	// замер plan показал LOB всего в 1,2 раза медленнее: ТЧ (26 000) долше справочника (2 000 + 21 600)
+	if got := order(makeTasks(1.2)); !strings.HasPrefix(got, "_document200_vt300/1 _document200_vt300/2 _reference500/1") {
+		t.Fatalf("порядок при замедлении 1,2: %s", got)
+	}
+	probe := probeResult{Steps: []probeStep{{Threads: 1, RowsPerSecond: 470_000, RawBytesPerSecond: 150 * megabyte}}, LOB: &lobProbe{RawBytesPerSecond: 15 * megabyte}}
+	if slowdown := lobSlowdownFromProbe(probe); math.Abs(slowdown-10) > 1e-9 {
+		t.Fatalf("замедление по замеру %.2f, ожидалось 10", slowdown)
+	}
+	if slowdown := lobSlowdownFromProbe(probeResult{Steps: probe.Steps}); slowdown != 0 {
+		t.Fatalf("без замера LOB замедление %.2f, ожидалось 0 (по умолчанию)", slowdown)
+	}
+	// Пока ждут другие таблицы — не больше половины потоков на одну; одна осталась — до perTable.
+	for _, testCase := range []struct {
+		perTable, threads int
+		others            bool
+		want              int
+	}{{8, 5, true, 3}, {8, 5, false, 8}, {2, 8, true, 2}, {8, 1, true, 8}, {8, 2, true, 1}} {
+		if got := tableReaderCap(testCase.perTable, testCase.threads, testCase.others); got != testCase.want {
+			t.Errorf("perTable %d, потоков %d, другие %v: %d, ожидалось %d", testCase.perTable, testCase.threads, testCase.others, got, testCase.want)
+		}
 	}
 }

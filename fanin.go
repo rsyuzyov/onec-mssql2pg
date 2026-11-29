@@ -299,9 +299,13 @@ func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, o
 			if len(pending) == 0 || ctx.Err() != nil {
 				return faninEntry{}, nil, false
 			}
+			threadLimit := options.workers
+			if options.gate != nil {
+				threadLimit, _ = options.gate.current()
+			}
 			for index, entry := range pending {
 				name := entry.task.T.Name
-				if active[name] < options.perTable {
+				if active[name] < tableReaderCap(options.perTable, threadLimit, otherTablePending(pending, name)) {
 					pending = append(pending[:index], pending[index+1:]...)
 					active[name]++
 					state := tables[name]
@@ -439,4 +443,25 @@ func runFanin(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tasks []Task, o
 	mu.Unlock()
 	wgW.Wait()
 	return errs
+}
+
+// tableReaderCap — сколько читателей сейчас может взять одна таблица. Пока в очереди есть части других таблиц,
+// таблица берет не больше половины потоков (округляя вверх): самая долгая таблица идет первой, но не забирает все
+// потоки — иначе остальные таблицы ждали бы ее целиком и хвост не сокращался бы (28.11: LOB-справочник на всех
+// потоках ~8 мин, потом остальные ~6). Других таблиц в очереди нет — до perTable, как раньше.
+func tableReaderCap(perTable, threadLimit int, othersWaiting bool) int {
+	if !othersWaiting || threadLimit <= 1 {
+		return perTable
+	}
+	return max(1, min(perTable, (threadLimit+1)/2))
+}
+
+// otherTablePending — в очереди есть части не этой таблицы.
+func otherTablePending(pending []faninEntry, name string) bool {
+	for _, entry := range pending {
+		if entry.task.T.Name != name {
+			return true
+		}
+	}
+	return false
 }

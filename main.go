@@ -411,6 +411,7 @@ func main() {
 			}
 		}
 	case "copy":
+		lobSlowdown := 0.0
 		if *profileName != "" {
 			spec := profiles[*profileName]
 			var inputs planInputs
@@ -429,6 +430,7 @@ func main() {
 			}
 			result := computePlan(inputs, spec, overrides, relay != nil)
 			printPlan(os.Stderr, result, true)
+			lobSlowdown = lobSlowdownFromProbe(inputs.Probe)
 			*workers, *splitMB, *splitRows, *perTable = result.Workers, result.SplitMB, result.SplitRows, result.ReadersPerTable
 			db.SetMaxOpenConns(*workers + 2)
 			tuning := readTuning{maxDop: result.MaxDop, lowPriority: result.LowPriority, limiter: newRateLimiter(result.NetLimitBytesPerSecond)}
@@ -479,9 +481,14 @@ func main() {
 				busyLimit: autotuneBusyLimit(spec, overrides.SourceCPUShare, overrides.SourceCPUSet, idleBefore), growth: 1.05, holdIntervals: 4}
 			db.SetMaxOpenConns(autotuneSettings.maxWorkers + 2)
 		}
+		if lobSlowdown > 0 {
+			log.Printf("порядок задач: самые долгие первыми; LOB вне строки в %.1f раза медленнее строк (замер plan)", lobSlowdown)
+		} else {
+			log.Printf("порядок задач: самые долгие первыми; LOB вне строки в %d раз медленнее строк (без замера plan — оценка)", defaultLOBSlowdown)
+		}
 		if err := runCopy(ctx, db, pg, tables, copyOpts{workers: *workers, splitRows: *splitRows, splitMB: *splitMB,
 			yearOffset: *yearOffset, truncate: *truncate, unloggedSplit: *unloggedSplit, phase: *phase, fanin: *fanin, perTable: *perTable,
-			shardK: shardK, shardN: shardN, failStreak: *failStreak, autotune: autotuneSettings}); err != nil {
+			shardK: shardK, shardN: shardN, failStreak: *failStreak, autotune: autotuneSettings, lobSlowdown: lobSlowdown}); err != nil {
 			log.Fatal(err)
 		}
 	case "cdc-enable":

@@ -385,6 +385,60 @@ type copyOpts struct {
 	shardK, shardN int             // заливка на нескольких хостах: этот экземпляр берет задачи с номером i%N == K
 	failStreak     int             // столько частей подряд с одной ошибкой — остановка заливки; 0 — без остановки
 	autotune       *autotuneConfig // регулировка потоков по ходу; nil — потоков ровно workers
+	lobSlowdown    float64         // во сколько раз LOB вне строки читается медленнее строк; 0 — defaultLOBSlowdown
+}
+
+// defaultLOBSlowdown — во сколько раз байт LOB вне строки (LOB_DATA, ROW_OVERFLOW_DATA) читается дольше байта
+// в строке, если замера plan нет. Замеры 28.11 на двух стендах: холодный bcp одним потоком — LOB 13–18 МБ/с,
+// строки в строке 140–168 МБ/с, ×9–11 и на SATA SSD, и на NVMe: LOB-страницы лежат вне строки и читаются
+// вразброс. Берем 10 — порядок величины; ошибка в 2 раза порядок крупных таблиц почти не меняет.
+const defaultLOBSlowdown = 10
+
+// expectedCost — ожидаемое время таблицы в «байтах строк»: объем в строке + объем LOB × замедление LOB + 100 байт
+// на строку (накладные на строку у узких таблиц). LOB-объем — реальный (tableLOBMB), не общий размер: шапка
+// с коротким nvarchar(max) — обычная таблица, а справочник с файлами — долгая, хотя по размеру сравнима с ТЧ.
+func expectedCost(table *Table, lobSlowdown float64) int64 {
+	if lobSlowdown <= 0 {
+		lobSlowdown = defaultLOBSlowdown
+	}
+	lobMB := min(tableLOBMB(table), table.SizeMB)
+	inRowMB := table.SizeMB - lobMB
+	return int64((float64(inRowMB)+float64(lobMB)*lobSlowdown)*1024*1024) + table.Rows*100
+}
+
+// sortTasksByExpectedTime — самые долгие по ожидаемому времени таблицы первыми (все части таблицы рядом, в порядке
+// частей): хвост заливки — одна долгая таблица, и чем раньше она начата, тем короче хвост (28.11: LOB-справочник
+// шел последним, 8 мин хвоста после остальных 6). Так во всех режимах — без fanin, с fanin (один COPY на таблицу)
+// и через -relay. Порядок одинаков у всех экземпляров (выборка для границ — REPEATABLE, копия неизменна):
+// на этом держится деление задач между хостами.
+func sortTasksByExpectedTime(tasks []Task) {
+	tableCost := map[*Table]int64{}
+	for _, task := range tasks {
+		tableCost[task.T] += task.Est
+	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		left, right := tasks[i], tasks[j]
+		if tableCost[left.T] != tableCost[right.T] {
+			return tableCost[left.T] > tableCost[right.T]
+		}
+		if left.T.Name != right.T.Name {
+			return left.T.Name < right.T.Name
+		}
+		return left.Part < right.Part
+	})
+}
+
+// lobSlowdownFromProbe — замедление LOB по замеру plan: скорость строк одним потоком / скорость LOB одним потоком
+// (в пределах 1…100); замера нет — 0 (берется defaultLOBSlowdown).
+func lobSlowdownFromProbe(probe probeResult) float64 {
+	if probe.LOB == nil || probe.LOB.Skipped != "" || probe.LOB.RawBytesPerSecond <= 0 || probe.TableHasLOB {
+		return 0
+	}
+	single, ok := singleStep(probe.Steps)
+	if !ok || single.RawBytesPerSecond <= 0 {
+		return 0
+	}
+	return min(max(single.RawBytesPerSecond/probe.LOB.RawBytesPerSecond, 1), 100)
 }
 
 func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table, o copyOpts) error {
@@ -396,25 +450,13 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 		if err != nil {
 			return fmt.Errorf("%s: разбиение: %w", t.Name, err)
 		}
-		// Оценка задачи — доля объема таблицы (с LOB), а не строк: иначе таблица с крупными
-		// двоичными данными уходит в хвост очереди и держит всю заливку.
+		// Оценка задачи — доля ожидаемого времени таблицы (expectedCost), а не строк и не объема.
 		for i := range tt {
-			tt[i].Est = (t.SizeMB*1024*1024 + t.Rows*100) / int64(len(tt))
+			tt[i].Est = expectedCost(t, o.lobSlowdown) / int64(len(tt))
 		}
 		tasks = append(tasks, tt...)
 	}
-	// Порядок задач одинаков у всех экземпляров (выборка для границ — REPEATABLE, копия неизменна):
-	// на этом держится деление задач между хостами.
-	sort.SliceStable(tasks, func(i, j int) bool {
-		a, b := tasks[i], tasks[j]
-		if a.Est != b.Est {
-			return a.Est > b.Est
-		}
-		if a.T.Name != b.T.Name {
-			return a.T.Name < b.T.Name
-		}
-		return a.Part < b.Part
-	})
+	sortTasksByExpectedTime(tasks)
 
 	// При wal_level=minimal журнал не пишется для таблицы, очищенной в той же транзакции (цельные
 	// таблицы), и для UNLOGGED (разрезанные: их части льются параллельно, после — SET LOGGED).
