@@ -27,6 +27,9 @@ import (
 	_ "github.com/microsoft/go-mssqldb"
 )
 
+var targetSchema = "public"
+var sourceCP1251 bool
+
 func main() {
 	mode := flag.String("mode", "copy", "copy | plan | splits | verify-counts | verify-binarydata | verify-pg | ddl | prepare | restore | delta | cdc-enable | cdc-disable | serve")
 	workers := flag.Int("workers", 24, "число параллельных потоков")
@@ -34,6 +37,8 @@ func main() {
 	splitMB := flag.Int64("split-mb", 2048, "таблицы больше этого объема (МБ, с LOB) делятся на части по ключу")
 	ddlFile := flag.String("ddl", "", "режим ddl: файл с командами (CREATE INDEX, ALTER TABLE ...), выполняются параллельно")
 	format := flag.String("format", "binary", "формат COPY в PostgreSQL: binary | text")
+	pgSchemaFlag := flag.String("pg-schema", "public", "схема PostgreSQL; для Babelfish — <база>_dbo, например complex2009_dbo")
+	sourceCP1251Flag := flag.Bool("source-cp1251", false, "строки char/varchar/text в MSSQL в cp1251 (1С 7.7); UTF-8 строки не трогаются")
 	reader := flag.String("reader", "auto", "copy, serve: чем читать строки MS SQL — auto (bcp, если он есть и запускается, иначе драйвер) | bcp (без bcp — ошибка) | driver")
 	bcpBinary := flag.String("bcp", defaultBcpPath(), "-reader bcp: путь к bcp (например /opt/mssql-tools18/bin/bcp)")
 	listen := flag.String("listen", "", "serve: адрес:порт читателя у источника, например 10.0.0.5:5480")
@@ -122,6 +127,8 @@ func main() {
 		defer pprof.StopCPUProfile()
 	}
 	copyBinary = *format == "binary"
+	targetSchema = *pgSchemaFlag
+	sourceCP1251 = *sourceCP1251Flag
 	readerKind, bcpPath = *reader, *bcpBinary
 	debug.SetGCPercent(*gcPercent)
 

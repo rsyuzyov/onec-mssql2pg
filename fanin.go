@@ -55,7 +55,7 @@ func (tw *tableWriter) run(pg *pgxpool.Pool) error {
 		return err
 	}
 	defer conn.Release()
-	if _, err := conn.Exec(tw.ctx, "set synchronous_commit = off; begin; truncate "+qpg(tw.t.Name)); err != nil {
+	if _, err := conn.Exec(tw.ctx, "set synchronous_commit = off; begin; truncate "+qpgTable(tw.t.Name)); err != nil {
 		tw.cancel()
 		tw.drain()
 		return fmt.Errorf("%s: truncate: %w", tw.t.Name, err)
@@ -82,7 +82,7 @@ func (tw *tableWriter) run(pg *pgxpool.Pool) error {
 		cols[i] = qpg(c.Name)
 	}
 	_, err = conn.Conn().PgConn().CopyFrom(tw.ctx, pr,
-		fmt.Sprintf("copy %s (%s) from stdin with (format binary, freeze)", qpg(tw.t.Name), strings.Join(cols, ", ")))
+		fmt.Sprintf("copy %s (%s) from stdin with (format binary, freeze)", qpgTable(tw.t.Name), strings.Join(cols, ", ")))
 	if err != nil {
 		tw.cancel()
 		pr.CloseWithError(err)

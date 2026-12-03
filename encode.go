@@ -6,7 +6,15 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/charmap"
 )
+
+// cp1251Decoder — строки char/varchar/text в 1С 7.7 на MS SQL хранятся в cp1251.
+var cp1251Decoder = charmap.Windows1251.NewDecoder()
+
+func decodeCp1251(b []byte) ([]byte, error) { return cp1251Decoder.Bytes(b) }
 
 // encoder пишет значение колонки в формате COPY text.
 type encoder func(w *bufio.Writer, v any) error
@@ -113,6 +121,37 @@ func makeEncoder(c Col, yearOffset int, fx *fixes) (encoder, error) {
 			}
 			return nil
 		}, nil
+	case "bit":
+		return func(w *bufio.Writer, v any) error {
+			switch x := v.(type) {
+			case nil:
+				writeNull(w)
+			case bool:
+				if x {
+					w.WriteByte('1')
+				} else {
+					w.WriteByte('0')
+				}
+			case []byte:
+				flag := byte('0')
+				for _, b := range x {
+					if b != 0 {
+						flag = '1'
+						break
+					}
+				}
+				w.WriteByte(flag)
+			case int64:
+				if x != 0 {
+					w.WriteByte('1')
+				} else {
+					w.WriteByte('0')
+				}
+			default:
+				return fmt.Errorf("bit: неожиданный тип %T", v)
+			}
+			return nil
+		}, nil
 	case "timestamp", "timestamptz", "date":
 		off := yearOffset
 		return func(w *bufio.Writer, v any) error {
@@ -161,9 +200,17 @@ func makeEncoder(c Col, yearOffset int, fx *fixes) (encoder, error) {
 			case nil:
 				writeNull(w)
 			case string:
-				writeText(w, x, fx)
+				b, err := normalizeText(c, []byte(x))
+				if err != nil {
+					return err
+				}
+				writeText(w, string(b), fx)
 			case []byte:
-				writeText(w, string(x), fx)
+				b, err := normalizeText(c, x)
+				if err != nil {
+					return err
+				}
+				writeText(w, string(b), fx)
 			case int64:
 				var tmp [32]byte
 				w.Write(strconv.AppendInt(tmp[:0], x, 10))
@@ -173,4 +220,13 @@ func makeEncoder(c Col, yearOffset int, fx *fixes) (encoder, error) {
 			return nil
 		}, nil
 	}
+}
+
+// normalizeText переводит cp1251 1С 7.7 в UTF-8. Если драйвер уже отдал UTF-8,
+// строку не трогаем: cp1251-кириллица почти всегда невалидна как UTF-8.
+func normalizeText(c Col, b []byte) ([]byte, error) {
+	if sourceCP1251 && isMsString(c.MsType) && c.MsType[0] != 'n' && !utf8.Valid(b) {
+		return decodeCp1251(b)
+	}
+	return b, nil
 }

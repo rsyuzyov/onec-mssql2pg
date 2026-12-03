@@ -30,6 +30,14 @@ type Task struct {
 func qms(name string) string { return "[" + strings.ReplaceAll(name, "]", "]]") + "]" }
 func qpg(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
+// qpgTable — имя таблицы с целевой схемой (для Babelfish: complex2009_dbo."_1ssystem").
+func qpgTable(name string) string {
+	if targetSchema == "" || targetSchema == "public" {
+		return qpg(name)
+	}
+	return qpg(targetSchema) + "." + qpg(name)
+}
+
 // splitTable режет большую таблицу на части по кластерному ключу. Колонки ключа с единственным
 // значением (разделитель, тип составного поля) уходят в условие равенства; колонка с немногими
 // значениями делится по значениям со спуском к следующей колонке; колонка с многими значениями
@@ -324,12 +332,12 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 		pr.CloseWithError(err)
 		return 0, err
 	}
-	cmd := fmt.Sprintf("copy %s (%s) from stdin", qpg(t.Name), strings.Join(pgCols, ", "))
+	cmd := fmt.Sprintf("copy %s (%s) from stdin", qpgTable(t.Name), strings.Join(pgCols, ", "))
 	if copyBinary {
 		cmd += " with (format binary)"
 	}
 	if tk.Solo {
-		if _, err := conn.Exec(ctx, "begin; truncate "+qpg(t.Name)); err != nil {
+		if _, err := conn.Exec(ctx, "begin; truncate "+qpgTable(t.Name)); err != nil {
 			pr.CloseWithError(err)
 			return 0, fmt.Errorf("%s: truncate: %w", t.Name, err)
 		}
@@ -482,7 +490,7 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 		// Цельные таблицы очищает сама задача (TRUNCATE в ее транзакции), разрезанные — здесь, один раз.
 		if truncate {
 			for _, t := range tables {
-				if _, err := pg.Exec(ctx, "truncate "+qpg(t.Name)); err != nil {
+				if _, err := pg.Exec(ctx, "truncate "+qpgTable(t.Name)); err != nil {
 					return fmt.Errorf("%s: truncate: %w", t.Name, err)
 				}
 			}
@@ -491,7 +499,7 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 			// а не тихое удвоение строк.
 			for _, name := range split {
 				var nonEmpty bool
-				if err := pg.QueryRow(ctx, "select exists (select 1 from "+qpg(name)+")").Scan(&nonEmpty); err != nil {
+				if err := pg.QueryRow(ctx, "select exists (select 1 from "+qpgTable(name)+")").Scan(&nonEmpty); err != nil {
 					return fmt.Errorf("%s: проверка пустоты: %w", name, err)
 				}
 				if nonEmpty {
@@ -500,7 +508,7 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 			}
 		}
 		for _, t := range unlogged {
-			if _, err := pg.Exec(ctx, "alter table "+qpg(t)+" set unlogged"); err != nil {
+			if _, err := pg.Exec(ctx, "alter table "+qpgTable(t)+" set unlogged"); err != nil {
 				return fmt.Errorf("%s: set unlogged: %w", t, err)
 			}
 		}
@@ -665,7 +673,7 @@ func runCopy(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tables []*Table,
 	close(stop)
 	if len(unlogged) > 0 {
 		t0 := time.Now()
-		if err := parallelExec(ctx, pg, unlogged, workers, func(t string) string { return "alter table " + qpg(t) + " set logged" }); err != nil {
+		if err := parallelExec(ctx, pg, unlogged, workers, func(t string) string { return "alter table " + qpgTable(t) + " set logged" }); err != nil {
 			errs = append(errs, err.Error())
 		}
 		log.Printf("SET LOGGED для %d таблиц за %s", len(unlogged), time.Since(t0).Round(time.Second))

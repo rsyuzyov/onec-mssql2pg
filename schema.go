@@ -44,8 +44,8 @@ func loadPg(ctx context.Context, pool *pgxpool.Pool) (map[string][]pgCol, error)
 		join pg_namespace n on n.oid = c.relnamespace
 		join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
 		join pg_type t on t.oid = a.atttypid
-		where n.nspname = 'public' and c.relkind = 'r'
-		order by c.relname, a.attnum`)
+		where n.nspname = $1 and c.relkind = 'r'
+		order by c.relname, a.attnum`, targetSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -55,6 +55,10 @@ func loadPg(ctx context.Context, pool *pgxpool.Pool) (map[string][]pgCol, error)
 		var c pgCol
 		if err := rows.Scan(&c.table, &c.name, &c.typ); err != nil {
 			return nil, err
+		}
+		switch c.typ {
+		case "datetime", "smalldatetime":
+			c.typ = "timestamp"
 		}
 		res[c.table] = append(res[c.table], c)
 	}

@@ -182,7 +182,7 @@ func runPrepare(ctx context.Context, pg *pgxpool.Pool, stateFile, restartCmd str
 	}
 	rows.Close()
 	for _, t := range tables {
-		if _, err := pg.Exec(ctx, fmt.Sprintf("alter table %s set (autovacuum_enabled = false)", qpg(t))); err != nil {
+		if _, err := pg.Exec(ctx, fmt.Sprintf("alter table %s set (autovacuum_enabled = false)", qpgTable(t))); err != nil {
 			return fmt.Errorf("%s: %w", t, err)
 		}
 	}
@@ -204,7 +204,7 @@ func runRestore(ctx context.Context, pg *pgxpool.Pool, stateFile, restartCmd str
 		return err
 	}
 	for _, t := range st.Tables {
-		if _, err := pg.Exec(ctx, fmt.Sprintf("alter table %s reset (autovacuum_enabled)", qpg(t))); err != nil {
+		if _, err := pg.Exec(ctx, fmt.Sprintf("alter table %s reset (autovacuum_enabled)", qpgTable(t))); err != nil {
 			log.Printf("%s: %v", t, err)
 		}
 	}

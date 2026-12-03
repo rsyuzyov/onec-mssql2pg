@@ -26,7 +26,7 @@ func pgTableSum(ctx context.Context, pool *pgxpool.Pool, table string, ignore []
 		row = "(to_jsonb(t) - array['" + strings.Join(ignore, "','") + "'])::text"
 	}
 	err := pool.QueryRow(ctx, fmt.Sprintf(
-		"select count(*), sum(hashtextextended(%s, 0)::numeric)::text from %s t", row, qpg(table))).Scan(&s.rows, &h)
+		"select count(*), sum(hashtextextended(%s, 0)::numeric)::text from %s t", row, qpgTable(table))).Scan(&s.rows, &h)
 	if h != nil {
 		s.hash = *h
 	}
@@ -139,7 +139,7 @@ func verifyCounts(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, pairs []cou
 				var msRows, pgRows int64
 				err := db.QueryRowContext(ctx, "select count_big(*) from "+qms(pair.msName)+" with (nolock)").Scan(&msRows)
 				if err == nil {
-					err = pg.QueryRow(ctx, "select count(*) from "+qpg(pair.pgName)).Scan(&pgRows)
+					err = pg.QueryRow(ctx, "select count(*) from "+qpgTable(pair.pgName)).Scan(&pgRows)
 				}
 				kind := ""
 				if pair.service {
