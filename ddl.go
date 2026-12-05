@@ -64,7 +64,7 @@ func ddlTable(f []string) string {
 			}
 		}
 	}
-	return strings.TrimPrefix(name, "public.")
+	return strings.TrimPrefix(strings.TrimPrefix(name, pgSchemaName()+"."), "public.")
 }
 
 // runDDL выполняет команды параллельно. Команды одной таблицы идут одна за другой в одном
@@ -82,7 +82,7 @@ func runDDL(ctx context.Context, pg *pgxpool.Pool, file string, workers int) err
 	}
 	size := map[string]int64{}
 	rows, err := pg.Query(ctx, `select c.relname, pg_relation_size(c.oid) from pg_class c
-		join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r'`)
+		join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relkind = 'r'`, pgSchemaName())
 	if err != nil {
 		return err
 	}

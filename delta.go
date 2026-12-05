@@ -213,7 +213,7 @@ func applyTable(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, dt deltaTable
 			allNames = append(allNames, qpg(c.Name))
 		}
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`create temp table _k on commit drop as select %s from %s limit 0;
-			create temp table _r (like %s) on commit drop`, strings.Join(keyNames, ", "), qpg(t.Name), qpg(t.Name))); err != nil {
+			create temp table _r (like %s) on commit drop`, strings.Join(keyNames, ", "), qpgTable(t.Name), qpgTable(t.Name))); err != nil {
 			return res, fmt.Errorf("%s: %w", t.Name, err)
 		}
 		var kbuf, rbuf bytes.Buffer
@@ -234,10 +234,10 @@ func applyTable(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, dt deltaTable
 		if _, err := tx.Conn().PgConn().CopyFrom(ctx, &rbuf, fmt.Sprintf("copy _r (%s) from stdin with (format binary)", strings.Join(allNames, ", "))); err != nil {
 			return res, fmt.Errorf("%s: строки: %w", t.Name, err)
 		}
-		if _, err := tx.Exec(ctx, fmt.Sprintf("delete from %s t using _k k where %s", qpg(t.Name), strings.Join(on, " and "))); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("delete from %s t using _k k where %s", qpgTable(t.Name), strings.Join(on, " and "))); err != nil {
 			return res, fmt.Errorf("%s: delete: %w", t.Name, err)
 		}
-		if _, err := tx.Exec(ctx, fmt.Sprintf("insert into %s (%s) select %s from _r", qpg(t.Name), strings.Join(allNames, ", "), strings.Join(allNames, ", "))); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("insert into %s (%s) select %s from _r", qpgTable(t.Name), strings.Join(allNames, ", "), strings.Join(allNames, ", "))); err != nil {
 			return res, fmt.Errorf("%s: insert: %w", t.Name, err)
 		}
 	}

@@ -209,6 +209,10 @@ func makeBinCol(c Col, yearOffset int, fx *fixes) (*binCol, error) {
 				bc.expr = fmt.Sprintf("cast(cast(%s as nvarchar(max)) as varbinary(max))", col)
 			}
 		}
+		cp1251Bytes := isCp1251Source(c)
+		if cp1251Bytes {
+			bc.expr = cp1251SelectExpr(c)
+		}
 		var d sql.RawBytes
 		bc.dest = &d
 		toText := c.PgType == "text" || c.PgType == "varchar" || c.PgType == "bpchar"
@@ -216,6 +220,13 @@ func makeBinCol(c Col, yearOffset int, fx *fixes) (*binCol, error) {
 			if d == nil {
 				putNull(w)
 				return nil
+			}
+			if cp1251Bytes {
+				decoded, err := decodeCp1251(d)
+				if err != nil {
+					return err
+				}
+				d = decoded
 			}
 			switch {
 			case unicode && !toText:

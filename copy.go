@@ -30,12 +30,20 @@ type Task struct {
 func qms(name string) string { return "[" + strings.ReplaceAll(name, "]", "]]") + "]" }
 func qpg(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
+// pgSchemaName — целевая схема PostgreSQL (-pg-schema), по умолчанию public.
+func pgSchemaName() string {
+	if targetSchema == "" {
+		return "public"
+	}
+	return targetSchema
+}
+
 // qpgTable — имя таблицы с целевой схемой (для Babelfish: complex2009_dbo."_1ssystem").
 func qpgTable(name string) string {
-	if targetSchema == "" || targetSchema == "public" {
+	if pgSchemaName() == "public" {
 		return qpg(name)
 	}
-	return qpg(targetSchema) + "." + qpg(name)
+	return qpg(pgSchemaName()) + "." + qpg(name)
 }
 
 // splitTable режет большую таблицу на части по кластерному ключу. Колонки ключа с единственным
@@ -271,6 +279,9 @@ func runTask(ctx context.Context, db *sql.DB, pg *pgxpool.Pool, tk Task, yearOff
 			}
 			encs = append(encs, e)
 			msCols[i] = qms(c.MsName)
+			if isCp1251Source(c) {
+				msCols[i] = cp1251SelectExpr(c)
+			}
 		}
 		vals := make([]any, len(t.Cols))
 		dests := make([]any, len(t.Cols))

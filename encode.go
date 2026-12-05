@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/text/encoding/charmap"
 )
@@ -200,7 +199,7 @@ func makeEncoder(c Col, yearOffset int, fx *fixes) (encoder, error) {
 			case nil:
 				writeNull(w)
 			case string:
-				b, err := normalizeText(c, []byte(x))
+				b, err := normalizeText(c, x)
 				if err != nil {
 					return err
 				}
@@ -222,11 +221,37 @@ func makeEncoder(c Col, yearOffset int, fx *fixes) (encoder, error) {
 	}
 }
 
-// normalizeText переводит cp1251 1С 7.7 в UTF-8. Если драйвер уже отдал UTF-8,
-// строку не трогаем: cp1251-кириллица почти всегда невалидна как UTF-8.
-func normalizeText(c Col, b []byte) ([]byte, error) {
-	if sourceCP1251 && isMsString(c.MsType) && c.MsType[0] != 'n' && !utf8.Valid(b) {
-		return decodeCp1251(b)
+// isCp1251Source — однобайтовая строковая колонка источника, байты которой в cp1251 (-source-cp1251).
+// Такие колонки читаются как varbinary (cp1251SelectExpr): драйвер иначе перекодирует их по collation
+// колонки, а у баз 1С 7.7 collation бывает латинским при байтах в cp1251 — получились бы «Ðåâ»,
+// неотличимые от правильного UTF-8.
+func isCp1251Source(c Col) bool {
+	return sourceCP1251 && isMsString(c.MsType) && c.MsType[0] != 'n'
+}
+
+// cp1251SelectExpr — выражение SELECT, отдающее сырые байты колонки (char/varchar/text).
+func cp1251SelectExpr(c Col) string {
+	quoted := qms(c.MsName)
+	if c.MsType == "text" {
+		return fmt.Sprintf("cast(cast(%s as varchar(max)) as varbinary(max))", quoted)
 	}
-	return b, nil
+	if c.MsLen > 0 {
+		return fmt.Sprintf("cast(%s as varbinary(%d))", quoted, c.MsLen)
+	}
+	return fmt.Sprintf("cast(%s as varbinary(max))", quoted)
+}
+
+// normalizeText переводит сырые байты cp1251 (isCp1251Source) в UTF-8. Строка, уже раскодированная
+// драйвером (тип string), не трогается: для isCp1251Source такого не бывает — колонка читается как varbinary.
+func normalizeText(c Col, value any) ([]byte, error) {
+	switch typed := value.(type) {
+	case []byte:
+		if isCp1251Source(c) {
+			return decodeCp1251(typed)
+		}
+		return typed, nil
+	case string:
+		return []byte(typed), nil
+	}
+	return nil, fmt.Errorf("normalizeText: неожиданный тип %T", value)
 }

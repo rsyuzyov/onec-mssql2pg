@@ -492,6 +492,20 @@ onec-mssql2pg -mode copy -profile gentle -autotune -relay 10.0.0.5:5480 -exclude
 Таблицы отбираются регулярками по именам PostgreSQL: `-only`, `-exclude`. Например, переносить только
 данные 1С без служебных: `-exclude '^[^_]|^_yearoffset$'`.
 
+### 1С 7.7 и Babelfish: `-pg-schema`, `-source-cp1251`
+
+Для переноса базы 1С 7.7 (SQL-версия) в Babelfish for PostgreSQL. Схема и процедуры создаются заранее
+(T-SQL), утилита только переливает строки.
+
+- `-pg-schema <база>_dbo` — целевая схема (у Babelfish в режиме multi-db это `complex2009_dbo` и т.п.).
+  Учитывается во всех режимах: `copy`, `prepare`/`restore`, `ddl`, `delta`, `verify-*`.
+- `-source-cp1251` — однобайтовые строки (`char`, `varchar`, `text`) 1С 7.7 хранит в cp1251 и при латинском
+  collation базы. Колонки читаются как `varbinary` и перекодируются из cp1251 всегда — без угадывания:
+  драйвер по латинскому collation выдал бы «Ðåâ», которые выглядят как корректный UTF-8. `nchar`/`nvarchar`
+  не трогаются. При чтении через `serve` флаг указывается и у читателя.
+- Типы Babelfish `datetime`/`smalldatetime` заливаются как `timestamp`, `bit` — как `0`/`1`.
+- `_YearOffset` в 7.7 нет — сдвиг лет 0.
+
 ## Сборка
 
 ```

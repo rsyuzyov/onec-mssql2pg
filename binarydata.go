@@ -91,7 +91,7 @@ func sampleColumn(ctx context.Context, pg *pgxpool.Pool, table, column string, s
 	}
 	rows, err := transaction.Query(ctx, fmt.Sprintf(
 		`select substring(%[1]s from 3 for 16) from %[2]s where substring(%[1]s from 1 for 2) = $1 and length(%[1]s) >= 18 limit %[3]d`,
-		qpg(column), qpg(table), sampleSize), []byte(blockStoragePrefix))
+		qpg(column), qpgTable(table), sampleSize), []byte(blockStoragePrefix))
 	if err != nil {
 		return nil, err
 	}

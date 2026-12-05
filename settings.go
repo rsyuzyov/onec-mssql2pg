@@ -166,8 +166,8 @@ func runPrepare(ctx context.Context, pg *pgxpool.Pool, stateFile, restartCmd str
 	// Автоочистка по таблицам: глобальный autovacuum=off не мешает запуску от переполнения счетчика
 	// транзакций, а табличный параметр отключает очистку этой таблицы и в анализе.
 	rows, err := pg.Query(ctx, `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
-		where n.nspname = 'public' and c.relkind = 'r'
-		and not coalesce('autovacuum_enabled=false' = any(c.reloptions), false)`)
+		where n.nspname = $1 and c.relkind = 'r'
+		and not coalesce('autovacuum_enabled=false' = any(c.reloptions), false)`, pgSchemaName())
 	if err != nil {
 		return err
 	}
